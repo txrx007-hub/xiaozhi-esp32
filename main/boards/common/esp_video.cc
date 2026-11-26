@@ -834,8 +834,9 @@ bool EspVideo::CaptureImpl(int frames, bool preview) {
                 frame_.format = 0;
             }
             frame_.len = buf.bytesused;
+            // WALL-E (rev 142): 16 byte aligned so that the JPEG encoder can read a YUYV frame where it lies (image_to_jpeg.cpp) instead of copying it into a second block
             frame_.data =
-                (uint8_t*)heap_caps_malloc(frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                (uint8_t*)heap_caps_aligned_alloc(16, frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!frame_.data) {
                 ESP_LOGE(TAG, "alloc frame copy failed: need allocate %lu bytes", buf.bytesused);
                 if (ioctl(video_fd_, VIDIOC_QBUF, &buf) != 0) {

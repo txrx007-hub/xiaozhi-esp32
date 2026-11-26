@@ -9,6 +9,7 @@ The app and the backend keep their own version names (app `versionName`, backend
 
 | Revision | Date | What | App | Landing page / backend |
 |---|---|---|---|---|
+| 142 | 2026-11-26 | **Pictures fail with "could not be turned into a JPEG (memory)" (every capture from 25 Nov 18:42 on): the JPEG encoder no longer copies the frame.** The frame copy (937 KB, now 16 byte aligned) is read in place instead of being copied into a second 937 KB block, which lowers the PSRAM peak of a picture from about 2.2 MB to about 1.3 MB. The failing step now logs what was free. Includes 141 (landing page TX / RX in KB/s) | - | - |
 | 141 | 2026-11-26 | **Landing page: TX / RX in KB/s** (from the robot's byte counters, 1 KB = 1000 bytes; was packets per second). Only the embedded page changed | - | web submodule commit "Overview TX / RX in KB/s" |
 | 140 | 2026-11-24 | **Photo preview stays 5 s** (was 3.5 s) | - | - |
 | 139 | 2026-11-24 | **Photo preview fills the screen**: the picture shown for 3.5 s after a photo is scaled to cover the whole 240x240 screen like the music picture (cropped left and right) instead of 240x180 with black bars | - | - |

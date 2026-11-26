@@ -45,8 +45,14 @@ static __always_inline uint8_t expand_6_to_8(uint8_t v) {
     return (uint8_t)((v << 2) | (v >> 4));
 }
 
+// borrowed (WALL-E, rev 142): set to true when the returned buffer IS the caller's own picture (nothing was copied, so nothing may be freed). A YUYV picture that already lies
+// on a 16 byte boundary is read by the encoder where it is: the copy below was a second 937 KB block of PSRAM at 800x600, and with the first (the frame copy) and the output
+// buffer it took about 2.2 MB at the peak, which is more than the PSRAM has left once the cover and other screens have taken their permanent buffers (the pictures failed
+// from 25 Nov 2026 18:42 with "alloc out buffer failed" although 2.2 MB was free).
 static uint8_t* convert_input_to_encoder_buf(const uint8_t* src, uint16_t width, uint16_t height, v4l2_pix_fmt_t format,
-                                             jpeg_pixel_format_t* out_fmt, int* out_size) {
+                                             jpeg_pixel_format_t* out_fmt, int* out_size, bool* borrowed) {
+    if (borrowed)
+        *borrowed = false;
     // GRAY 直接作为 JPEG_PIXEL_FORMAT_GRAY 输入
     if (format == V4L2_PIX_FMT_GREY) {
         int sz = (int)width * (int)height;
@@ -64,6 +70,14 @@ static uint8_t* convert_input_to_encoder_buf(const uint8_t* src, uint16_t width,
     // V4L2 YUYV (Y Cb Y Cr) 可直接作为 JPEG_PIXEL_FORMAT_YCbYCr 输入
     if (format == V4L2_PIX_FMT_YUYV) {
         int sz = (int)width * (int)height * 2;
+        if (borrowed && (reinterpret_cast<uintptr_t>(src) & 15) == 0) {
+            if (out_fmt)
+                *out_fmt = JPEG_PIXEL_FORMAT_YCbYCr;
+            if (out_size)
+                *out_size = sz;
+            *borrowed = true;
+            return const_cast<uint8_t*>(src);
+        }
         uint8_t* buf = (uint8_t*)jpeg_calloc_align(sz, 16);
         if (!buf)
             return NULL;
@@ -365,9 +379,11 @@ static bool encode_with_esp_new_jpeg(const uint8_t* src, size_t src_len, uint16_
 
     jpeg_pixel_format_t enc_src_type = JPEG_PIXEL_FORMAT_RGB888;
     int enc_in_size = 0;
-    uint8_t* enc_in = convert_input_to_encoder_buf(src, width, height, format, &enc_src_type, &enc_in_size);
+    bool enc_in_borrowed = false;
+    uint8_t* enc_in = convert_input_to_encoder_buf(src, width, height, format, &enc_src_type, &enc_in_size, &enc_in_borrowed);
     if (!enc_in) {
-        ESP_LOGE(TAG, "alloc/convert input failed");
+        ESP_LOGE(TAG, "alloc/convert input failed (PSRAM free %u KB, largest block %u KB)",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
         return false;
     }
 
@@ -383,7 +399,8 @@ static bool encode_with_esp_new_jpeg(const uint8_t* src, size_t src_len, uint16_
     jpeg_enc_handle_t h = NULL;
     jpeg_error_t ret = jpeg_enc_open(&cfg, &h);
     if (ret != JPEG_ERR_OK) {
-        jpeg_free_align(enc_in);
+        if (!enc_in_borrowed)
+            jpeg_free_align(enc_in);
         ESP_LOGE(TAG, "jpeg_enc_open failed: %d", (int)ret);
         return false;
     }
@@ -393,15 +410,20 @@ static bool encode_with_esp_new_jpeg(const uint8_t* src, size_t src_len, uint16_
     uint8_t* outbuf = (uint8_t*)malloc_psram(out_cap);
     if (!outbuf) {
         jpeg_enc_close(h);
-        jpeg_free_align(enc_in);
-        ESP_LOGE(TAG, "alloc out buffer failed");
+        if (!enc_in_borrowed)
+            jpeg_free_align(enc_in);
+        // WALL-E: what was free at the moment it failed (the next failure then explains itself in the log)
+        ESP_LOGE(TAG, "alloc out buffer failed: wanted %u KB, PSRAM free %u KB, largest block %u KB, lowest free ever %u KB, input %s", (unsigned)(out_cap / 1024),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024),
+                 (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM) / 1024), enc_in_borrowed ? "read in place" : "copied");
         return false;
     }
 
     int out_len = 0;
     ret = jpeg_enc_process(h, enc_in, enc_in_size, outbuf, (int)out_cap, &out_len);
     jpeg_enc_close(h);
-    jpeg_free_align(enc_in);
+    if (!enc_in_borrowed)
+        jpeg_free_align(enc_in);
 
     if (ret != JPEG_ERR_OK) {
         free(outbuf);

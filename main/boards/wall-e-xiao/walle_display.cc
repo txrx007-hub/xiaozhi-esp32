@@ -2363,6 +2363,16 @@ void WalleDisplay::CreateRadioArt() {
     lv_obj_remove_flag(radio_img_, LV_OBJ_FLAG_SCROLLABLE);
     radio_wifi_ = MakeLabel(radio_root_, &BUILTIN_ICON_FONT, 0xffffff, "");
     CreateWifiBars(radio_wifi_, radio_wifi_bars_);
+    // The song title: a dark strip with a line that scrolls when it is too long, where the bottom bar's text used to be (the picture covers the bottom bar).
+    radio_bar_ = MakeBox(radio_root_, 0, height_ - 30, width_, 24, 0x000000, 0);
+    lv_obj_set_style_bg_opa(radio_bar_, LV_OPA_60, 0);
+    radio_title_ = MakeLabel(radio_root_, LV_FONT_DEFAULT, 0xffffff, "");
+    lv_obj_set_width(radio_title_, width_ - 16);
+    lv_label_set_long_mode(radio_title_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_align(radio_title_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(radio_title_, 8, height_ - 26);
+    lv_obj_add_flag(radio_bar_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(radio_title_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(radio_root_, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -2386,8 +2396,22 @@ bool WalleDisplay::RadioShow() {
     return true;
 }
 
+void WalleDisplay::SetRadioTitle(const std::string& text) {
+    std::lock_guard<std::mutex> g(radio_title_mutex_);
+    if (text != radio_title_text_) {
+        radio_title_text_ = text;
+        radio_title_dirty_ = true;
+    }
+}
+
+std::string WalleDisplay::RadioTitle() {
+    std::lock_guard<std::mutex> g(radio_title_mutex_);
+    return radio_title_text_;
+}
+
 void WalleDisplay::RadioClear() {
     radio_valid_ = false;
+    SetRadioTitle("");
 }
 
 // LVGL timer (display lock held). The station cover shows only over the music screen, with the setting "station cover"; with another music picture chosen it stays held
@@ -2405,7 +2429,18 @@ void WalleDisplay::UpdateRadioArt() {
         } else if (now - radio_music_off_us_ > kRadioMusicOffGraceUs) {
             radio_valid_ = false;
             radio_music_off_us_ = 0;
+            SetRadioTitle("");   // the picture is gone, so is its title (the sender brings both again)
         }
+    }
+    if (radio_title_dirty_.exchange(false) && radio_title_ != nullptr) {   // a new song title (set by the web task, put into the label here, under the display lock)
+        std::string text;
+        {
+            std::lock_guard<std::mutex> g(radio_title_mutex_);
+            text = radio_title_text_;
+        }
+        lv_label_set_text(radio_title_, text.c_str());
+        SetShown(radio_title_, !text.empty());
+        SetShown(radio_bar_, !text.empty());
     }
     const bool want = radio_valid_.load() && music_screen_shown_.load() && music_icon_.load() == kStationIcon && !blank_ && !clock_shown_ &&
                       !qr_shown_.load() && !game_shown_.load();

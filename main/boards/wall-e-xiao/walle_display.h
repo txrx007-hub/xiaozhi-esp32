@@ -175,6 +175,9 @@ public:
     bool RadioUp() const { return radio_shown_.load(); }
     bool MusicScreenUp() const { return music_screen_shown_.load(); }
     int MusicIcon() const { return music_icon_.load(); }
+    // The song title line over the station cover (POST /api/radiotitle): the voice server sends "Artist - Title" (or the station name), it scrolls along the bottom of the picture.
+    void SetRadioTitle(const std::string& text);   // empty = no line
+    std::string RadioTitle();                      // what the line says now (the status page's radio_title; the sender compares it to know it arrived)
 
     // Ticker (POST /api/ticker, see walle_web.cc): one line of text that scrolls along the bottom of the idle screen (the prices of the watchlist in the voice server's panel).
     // Shown only while the robot is in Standby and nothing else owns the screen (a cover, the game, the music screen, a QR page, the blank screen); over the idle clock too.
@@ -297,6 +300,11 @@ private:
     lv_obj_t* radio_root_ = nullptr;
     lv_obj_t* radio_img_ = nullptr;
     lv_obj_t* radio_wifi_ = nullptr;
+    lv_obj_t* radio_bar_ = nullptr;     // the dark strip behind the title
+    lv_obj_t* radio_title_ = nullptr;
+    std::mutex radio_title_mutex_;      // guards the two members below only
+    std::string radio_title_text_;
+    std::atomic<bool> radio_title_dirty_{false};
     lv_obj_t* radio_wifi_bars_[kWifiBars] = {};
     std::atomic<bool> radio_valid_{false};
     std::atomic<bool> radio_shown_{false};

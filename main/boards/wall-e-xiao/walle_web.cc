@@ -294,6 +294,7 @@ esp_err_t GetStatusHandler(httpd_req_t* req) {
     // The station cover (firmware 143 and newer): radio_art = a station picture is held, music_screen = the music screen is up, music_icon = the picture setting (4 = "station cover"). The voice server reads these to know what to send.
     cJSON_AddBoolToObject(root, "radio_art", board.walle_display() != nullptr && board.walle_display()->RadioArt());
     cJSON_AddBoolToObject(root, "music_screen", board.walle_display() != nullptr && board.walle_display()->MusicScreenUp());
+    cJSON_AddStringToObject(root, "radio_title", board.walle_display() != nullptr ? board.walle_display()->RadioTitle().c_str() : "");   // the song title line over the station cover (firmware 144 and newer)
     cJSON_AddNumberToObject(root, "music_icon", board.walle_display() != nullptr ? board.walle_display()->MusicIcon() : 0);
     cJSON_AddBoolToObject(root, "follow", WalleSettings::GetInstance().GetBool("follow_mode"));   // follow mode: the toggle of the page and the app
     cJSON_AddBoolToObject(root, "eyes", WalleSettings::GetInstance().GetBool("eyes_follow"));     // eyes follow: its own toggle next to it (firmware build 94 and newer)
@@ -1035,6 +1036,33 @@ esp_err_t PostRadioCoverHandler(httpd_req_t* req) {
     return SendJson(req, out);
 }
 
+// POST /api/radiotitle  body {"text": "Artist - Title"}: the song title line over the station cover (the voice server sends what the station's stream says plays; empty text = no line).
+// Printable ASCII only, at most 120 characters. Answer {"ok": true}. Firmware 144 and newer.
+esp_err_t PostRadioTitleHandler(httpd_req_t* req) {
+    WalleDisplay* display = WallEBoard::Get().walle_display();
+    std::string body;
+    if (display == nullptr || !ReadBody(req, body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request body");
+        return ESP_FAIL;
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    const cJSON* text_item = root ? cJSON_GetObjectItem(root, "text") : nullptr;
+    std::string text;
+    if (cJSON_IsString(text_item) && text_item->valuestring != nullptr) {
+        for (const char* p = text_item->valuestring; *p != 0 && text.size() < 120; ++p) {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if (c >= 32 && c < 127 && c != 0x22 && c != 0x5c) {
+                text += static_cast<char>(c);
+            }
+        }
+    }
+    if (root) cJSON_Delete(root);
+    display->SetRadioTitle(text);
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "ok", true);
+    return SendJson(req, out);
+}
+
 // POST /api/call  body {"text": "Good morning, Alex. It's 7:42 currently.", "face": true}: the robot wakes up and says the text (the greeter in the panel asks for this when it
 // sees you). With "face": true it first turns to the face (Face me, which only turns when the face is off centre) and speaks only when it ended facing it.
 // Only when the robot is idle: not napping, not ringing, not in a conversation (answer {"ok": false, "message": why}). The voice server speaks the text and keeps it in the
@@ -1147,7 +1175,7 @@ void Start() {
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 22;
     config.lru_purge_enable = true;
     if (httpd_start(&s_server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start the LAN settings page");
@@ -1175,6 +1203,7 @@ void Start() {
         {.uri = "/api/game", .method = HTTP_POST, .handler = PostGameHandler, .user_ctx = nullptr},
         {.uri = "/api/cover", .method = HTTP_POST, .handler = PostCoverHandler, .user_ctx = nullptr},
         {.uri = "/api/radiocover", .method = HTTP_POST, .handler = PostRadioCoverHandler, .user_ctx = nullptr},
+        {.uri = "/api/radiotitle", .method = HTTP_POST, .handler = PostRadioTitleHandler, .user_ctx = nullptr},
         {.uri = "/api/ticker", .method = HTTP_POST, .handler = PostTickerHandler, .user_ctx = nullptr},
     };
     for (const auto& route : kRoutes) {

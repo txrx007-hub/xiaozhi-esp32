@@ -21,8 +21,8 @@ constexpr const char* kLogLevels[] = {"error", "warn", "info", "debug"};
 constexpr const char* const* kVisualizerModes = walle_spectrum::kModeNames;
 constexpr int kVisualizerModeCount = walle_spectrum::kModeCount;
 // The picture that replaces the eyes while music plays.
-constexpr const char* kMusicIcons[] = {"music icon 1", "music icon 2", "music icon 3", "music icon 4"};
-constexpr int kMusicIconCount = 4;
+constexpr const char* kMusicIcons[] = {"music icon 1", "music icon 2", "music icon 3", "music icon 4", "station cover"};
+constexpr int kMusicIconCount = 5;
 // How Jarvis's spoken words show under the face: one line scrolling right to left, or chat-style lines scrolling top to bottom.
 constexpr const char* kSubtitleStyles[] = {"line", "chat"};
 constexpr int kSubtitleStyleCount = 2;
@@ -141,7 +141,7 @@ WalleSettings::WalleSettings() {
         {"visualizer_mode", Kind::kVisualizerMode, 0, kVisualizerModeCount - 1, 0,
          "what the screen shows while Jarvis speaks: off, winamp, rainbow, scope, radial, vu, mouth or orb"},
         {"music_icon", Kind::kMusicIcon, 0, kMusicIconCount - 1, 0,
-         "the picture that replaces the eyes while music plays: music icon 1, 2, 3 or 4"},
+         "the picture that replaces the eyes while music plays: music icon 1, 2, 3 or 4, or station cover (the radio station's logo, radio only)"},
         {"music_visualizer", Kind::kBool, 0, 1, 1,
          "the moving bars on the screen while music or radio plays; off shows only the music picture and saves processor time (the speaking screen effect has its own setting)"},
         {"log_level", Kind::kLogLevel, 0, 3, 1, "serial log detail: error, warn, info or debug"},
@@ -256,7 +256,7 @@ std::string WalleSettings::Range(const Def& def) const {
         case Kind::kVisualizerMode:
             return "off, winamp, scope, radial, vu, mouth, orb, rainbow";
         case Kind::kMusicIcon:
-            return "music icon 1, music icon 2, music icon 3, music icon 4";
+            return "music icon 1, music icon 2, music icon 3, music icon 4, station cover";
         case Kind::kSubtitleStyle:
             return "line, chat";
         case Kind::kBool:
@@ -363,7 +363,7 @@ std::expected<int, std::string> WalleSettings::Parse(const Def& def,
                     return i;
                 }
             }
-            return std::unexpected("music_icon must be music icon 1, 2, 3 or 4.");
+            return std::unexpected("music_icon must be music icon 1, 2, 3, 4 or station cover.");
 
         case Kind::kSubtitleStyle:
             for (int i = 0; i < kSubtitleStyleCount; ++i) {

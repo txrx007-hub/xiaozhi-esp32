@@ -164,6 +164,18 @@ public:
     void CoverClear();         // the picture is over
     bool CoverUp() const { return cover_shown_.load(); }
 
+    // Station cover (POST /api/radiocover, see walle_web.cc and setup/radiocover.py in the backend): while the RADIO plays and the setting music_icon is "station cover", the radio
+    // station's logo fills the whole screen behind the music screen (the Wi-Fi icon, the status dot, the mute icon and the Winamp bars lie over it). It is its own slot: it never touches
+    // the Spotify cover's rules, and it is only ever shown while the music screen is up. The picture lives in the same two buffers as the Spotify cover (no extra memory); whichever
+    // source sent last owns them, and the Spotify cover is told "no" while the station cover is held. kStationIcon is the music_icon value of "station cover".
+    static constexpr int kStationIcon = 4;
+    bool RadioShow();                                   // the staging buffer (CoverStage) holds a complete station picture: take it over
+    void RadioClear();                                  // the station picture is over
+    bool RadioArt() const { return radio_valid_.load(); }   // a station picture is held (the status page's radio_art)
+    bool RadioUp() const { return radio_shown_.load(); }
+    bool MusicScreenUp() const { return music_screen_shown_.load(); }
+    int MusicIcon() const { return music_icon_.load(); }
+
     // Ticker (POST /api/ticker, see walle_web.cc): one line of text that scrolls along the bottom of the idle screen (the prices of the watchlist in the voice server's panel).
     // Shown only while the robot is in Standby and nothing else owns the screen (a cover, the game, the music screen, a QR page, the blank screen); over the idle clock too.
     // The same text again only renews the time; the text goes by itself when nothing renews it for ttl_s seconds (the voice server renews it every 5 minutes).
@@ -279,6 +291,16 @@ private:
     // The cover wallpaper (see CoverShow): a full-screen box on the top layer with the picture and a copy of the Wi-Fi icon, under the mute icon and the status dot.
     void CreateCover();
     void UpdateCoverScreen();   // LVGL timer: shows and hides the cover
+    void CreateRadioArt();      // created before the ribbon and the bars, so they lie over the station picture
+    void UpdateRadioArt();      // LVGL timer: shows and hides the station cover, drops it when the music screen has been gone for a while
+    bool EnsureCoverBuf();      // the screen's copy of the picture (allocated on first use), shared by the Spotify cover and the station cover
+    lv_obj_t* radio_root_ = nullptr;
+    lv_obj_t* radio_img_ = nullptr;
+    lv_obj_t* radio_wifi_ = nullptr;
+    lv_obj_t* radio_wifi_bars_[kWifiBars] = {};
+    std::atomic<bool> radio_valid_{false};
+    std::atomic<bool> radio_shown_{false};
+    int64_t radio_music_off_us_ = 0;   // (LVGL timer only) since when the music screen is gone while a station picture is held
     void CreateTicker();
     void UpdateTickerScreen();  // LVGL timer: shows and hides the ticker, puts a new text in
     lv_obj_t* ticker_root_ = nullptr;

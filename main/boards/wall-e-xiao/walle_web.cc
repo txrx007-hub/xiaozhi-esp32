@@ -129,7 +129,7 @@ cJSON* SettingToJson(const WalleSettings::Def& def) {
         case WalleSettings::Kind::kMusicIcon: {
             cJSON_AddStringToObject(item, "value", settings.FormatCurrent(def).c_str());
             cJSON* options = cJSON_AddArrayToObject(item, "options");
-            for (const char* icon : {"music icon 1", "music icon 2", "music icon 3", "music icon 4"}) {
+            for (const char* icon : {"music icon 1", "music icon 2", "music icon 3", "music icon 4", "station cover"}) {
                 cJSON_AddItemToArray(options, cJSON_CreateString(icon));
             }
             break;
@@ -291,6 +291,10 @@ esp_err_t GetStatusHandler(httpd_req_t* req) {
     cJSON_AddBoolToObject(root, "music", board.walle_display() != nullptr && board.walle_display()->MusicPlaying());
     cJSON_AddBoolToObject(root, "cover", board.walle_display() != nullptr && board.walle_display()->CoverUp());   // the Spotify cover wallpaper is on the screen now (firmware 125 and newer)
     cJSON_AddNumberToObject(root, "cover_dbg", board.walle_display() != nullptr ? board.walle_display()->CoverDebug() : 0);   // bits: what keeps the cover off (see WalleDisplay::CoverDebug)
+    // The station cover (firmware 143 and newer): radio_art = a station picture is held, music_screen = the music screen is up, music_icon = the picture setting (4 = "station cover"). The voice server reads these to know what to send.
+    cJSON_AddBoolToObject(root, "radio_art", board.walle_display() != nullptr && board.walle_display()->RadioArt());
+    cJSON_AddBoolToObject(root, "music_screen", board.walle_display() != nullptr && board.walle_display()->MusicScreenUp());
+    cJSON_AddNumberToObject(root, "music_icon", board.walle_display() != nullptr ? board.walle_display()->MusicIcon() : 0);
     cJSON_AddBoolToObject(root, "follow", WalleSettings::GetInstance().GetBool("follow_mode"));   // follow mode: the toggle of the page and the app
     cJSON_AddBoolToObject(root, "eyes", WalleSettings::GetInstance().GetBool("eyes_follow"));     // eyes follow: its own toggle next to it (firmware build 94 and newer)
     cJSON_AddNumberToObject(root, "cpu_load", CpuLoadPercent());
@@ -912,6 +916,11 @@ esp_err_t PostCoverHandler(httpd_req_t* req) {
         return SendJson(req, out);
     }
     if (httpd_query_key_value(query, "keep", val, sizeof(val)) == ESP_OK) {
+        if (display->RadioArt()) {   // the station cover owns the screen while the radio plays: nothing to renew, and no picture to send again
+            cJSON_AddBoolToObject(out, "ok", true);
+            cJSON_AddBoolToObject(out, "shown", false);
+            return SendJson(req, out);
+        }
         if (display->HasCover()) {
             display->CoverKeep();
             cJSON_AddBoolToObject(out, "ok", true);
@@ -952,10 +961,76 @@ esp_err_t PostCoverHandler(httpd_req_t* req) {
         }
         received += n;
     }
+    if (display->RadioArt()) {   // the station cover owns the screen while the radio plays: the picture is dropped, not an error
+        cJSON_AddBoolToObject(out, "ok", true);
+        cJSON_AddBoolToObject(out, "shown", false);
+        return SendJson(req, out);
+    }
     const bool ok = display->CoverShow();
     cJSON_AddBoolToObject(out, "ok", ok);
     if (ok) {
         cJSON_AddBoolToObject(out, "shown", display->CoverUp());
+    }
+    return SendJson(req, out);
+}
+
+// POST /api/radiocover: the radio station's logo as the music screen's background (the voice server's module setup/radiocover.py, docs/radiocover.md in the backend). Firmware 143 and newer.
+//   POST /api/radiocover          body = 240 x 240 pixels, RGB565, little endian (115,200 bytes): the station picture. Only taken while the music screen is up; otherwise
+//                                 {"ok": false, "message": "no music screen"} and the sender tries again later. It shows when the setting music_icon is "station cover".
+//   POST /api/radiocover?clear=1  no body: the radio stopped, the picture goes
+// The picture goes by itself when the music screen has been gone for 20 s. Answer {"ok": true, "shown": bool}. Own route, own rules: the Spotify cover (/api/cover) is left alone.
+esp_err_t PostRadioCoverHandler(httpd_req_t* req) {
+    WalleDisplay* display = WallEBoard::Get().walle_display();
+    cJSON* out = cJSON_CreateObject();
+    if (display == nullptr) {
+        cJSON_AddBoolToObject(out, "ok", false);
+        cJSON_AddStringToObject(out, "message", "no screen");
+        return SendJson(req, out);
+    }
+    char query[32] = {};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    char val[4] = {};
+    if (httpd_query_key_value(query, "clear", val, sizeof(val)) == ESP_OK) {
+        display->RadioClear();
+        cJSON_AddBoolToObject(out, "ok", true);
+        return SendJson(req, out);
+    }
+    if (req->content_len != WalleDisplay::kCoverBytes) {
+        cJSON_Delete(out);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "the body must be 240 x 240 RGB565 (115200 bytes)");
+        return ESP_FAIL;
+    }
+    uint8_t* stage = display->CoverStage();
+    if (stage == nullptr) {
+        cJSON_AddBoolToObject(out, "ok", false);
+        cJSON_AddStringToObject(out, "message", "no memory");
+        return SendJson(req, out);
+    }
+    size_t received = 0;
+    int stalls = 0;
+    while (received < WalleDisplay::kCoverBytes) {
+        const int n = httpd_req_recv(req, reinterpret_cast<char*>(stage) + received, WalleDisplay::kCoverBytes - received);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++stalls >= 3) {   // the sender is gone: the web server must not wait for it for ever
+                ESP_LOGW(TAG, "Radio cover upload stalled at %u of %u bytes: dropped", (unsigned)received, (unsigned)WalleDisplay::kCoverBytes);
+                cJSON_Delete(out);
+                return ESP_FAIL;
+            }
+            continue;
+        }
+        stalls = 0;
+        if (n <= 0) {
+            cJSON_Delete(out);
+            return ESP_FAIL;
+        }
+        received += n;
+    }
+    const bool ok = display->RadioShow();
+    cJSON_AddBoolToObject(out, "ok", ok);
+    if (ok) {
+        cJSON_AddBoolToObject(out, "shown", display->MusicIcon() == WalleDisplay::kStationIcon);
+    } else {
+        cJSON_AddStringToObject(out, "message", display->MusicScreenUp() ? "no memory" : "no music screen");
     }
     return SendJson(req, out);
 }
@@ -1099,6 +1174,7 @@ void Start() {
         {.uri = "/api/camreg", .method = HTTP_POST, .handler = PostCamRegHandler, .user_ctx = nullptr},
         {.uri = "/api/game", .method = HTTP_POST, .handler = PostGameHandler, .user_ctx = nullptr},
         {.uri = "/api/cover", .method = HTTP_POST, .handler = PostCoverHandler, .user_ctx = nullptr},
+        {.uri = "/api/radiocover", .method = HTTP_POST, .handler = PostRadioCoverHandler, .user_ctx = nullptr},
         {.uri = "/api/ticker", .method = HTTP_POST, .handler = PostTickerHandler, .user_ctx = nullptr},
     };
     for (const auto& route : kRoutes) {

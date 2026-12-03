@@ -324,6 +324,7 @@ void WalleDisplay::SetupUI() {
         },
         LV_EVENT_INVALIDATE_AREA, this);
     // Order matters on the top layer: bars under the clock, status dot above everything.
+    CreateRadioArt();   // the station cover first: the bars, the icons and the clock all lie over it
     CreateRibbon();
     CreateVisuals();
     CreateWifiBars(network_label_, wifi_bars_);   // over the stock font icon, which stays in place as an invisible spacer
@@ -394,6 +395,13 @@ void WalleDisplay::PlaceWifiCorner() {
         lv_obj_set_style_translate_y(cover_wifi_, 0, 0);
         lv_obj_set_pos(cover_wifi_, kWifiLeft - r.x1, kWifiTop - r.y1);
     }
+    if (radio_wifi_ != nullptr && radio_root_ != nullptr) {   // and the station cover's copy
+        lv_area_t r;
+        lv_obj_get_coords(radio_root_, &r);
+        lv_obj_set_style_translate_x(radio_wifi_, 0, 0);
+        lv_obj_set_style_translate_y(radio_wifi_, 0, 0);
+        lv_obj_set_pos(radio_wifi_, kWifiLeft - r.x1, kWifiTop - r.y1);
+    }
 }
 
 void WalleDisplay::PaintWifiBars() {
@@ -407,6 +415,9 @@ void WalleDisplay::PaintWifiBars() {
         }
         if (cover_wifi_bars_[i] != nullptr) {
             lv_obj_set_style_bg_color(cover_wifi_bars_[i], colour, 0);
+        }
+        if (radio_wifi_bars_[i] != nullptr) {
+            lv_obj_set_style_bg_color(radio_wifi_bars_[i], colour, 0);
         }
     }
 }
@@ -635,6 +646,7 @@ void WalleDisplay::UpdateRibbon() {
         return;
     }
     UpdateMusicScreen(music_visual_.load() && mode == Ribbon::kOutput && !blank_ && !clock_shown_ && !game_up);
+    UpdateRadioArt();     // the radio station's logo over the music screen (after it, so the music screen's state is current)
     if (mode == Ribbon::kOff || blank_ || clock_shown_ || game_up || (music_visual_.load() && !music_bars_.load())) {
         if (ribbon_visible_) {
             lv_obj_add_flag(ribbon_, LV_OBJ_FLAG_HIDDEN);
@@ -825,7 +837,7 @@ void WalleDisplay::UpdateMusicScreen(bool want) {
             return;
         }
         if (icon != music_icon_drawn_ || big != music_big_drawn_) {
-            DrawMusicIcon(icon, big);
+            DrawMusicIcon(icon == kStationIcon ? 0 : icon, big);   // "station cover": the drawn icon 1 stays underneath, it shows while there is no station picture
             music_icon_drawn_ = icon;
             music_big_drawn_ = big;
         }
@@ -2281,25 +2293,40 @@ uint8_t* WalleDisplay::CoverStage() {
     return cover_stage_;
 }
 
+// The screen's copy of the picture, made on first use and shared by the Spotify cover and the station cover (display lock held).
+bool WalleDisplay::EnsureCoverBuf() {
+    if (cover_buf_ != nullptr) {
+        return true;
+    }
+    cover_buf_ = static_cast<uint8_t*>(heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (cover_buf_ == nullptr) {
+        ESP_LOGE(TAG, "No memory for the cover picture");
+        return false;
+    }
+    cover_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
+    cover_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
+    cover_dsc_.header.w = 240;
+    cover_dsc_.header.h = 240;
+    cover_dsc_.header.stride = 240 * 2;
+    cover_dsc_.data_size = kCoverBytes;
+    cover_dsc_.data = cover_buf_;
+    lv_image_set_src(cover_img_, &cover_dsc_);
+    if (radio_img_ != nullptr) {
+        lv_image_set_src(radio_img_, &cover_dsc_);
+    }
+    return true;
+}
+
 bool WalleDisplay::CoverShow() {
     if (cover_stage_ == nullptr || cover_img_ == nullptr || width_ != 240 || height_ != 240) {
         return false;
     }
+    if (radio_valid_.load()) {
+        return false;   // the station cover owns the picture buffers (the radio plays); the Spotify cover is sent again when it is gone
+    }
     DisplayLockGuard lock(this);
-    if (cover_buf_ == nullptr) {
-        cover_buf_ = static_cast<uint8_t*>(heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (cover_buf_ == nullptr) {
-            ESP_LOGE(TAG, "No memory for the cover picture");
-            return false;
-        }
-        cover_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
-        cover_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
-        cover_dsc_.header.w = 240;
-        cover_dsc_.header.h = 240;
-        cover_dsc_.header.stride = 240 * 2;
-        cover_dsc_.data_size = kCoverBytes;
-        cover_dsc_.data = cover_buf_;
-        lv_image_set_src(cover_img_, &cover_dsc_);
+    if (!EnsureCoverBuf()) {
+        return false;
     }
     memcpy(cover_buf_, cover_stage_, kCoverBytes);
     lv_obj_invalidate(cover_img_);
@@ -2315,8 +2342,90 @@ void WalleDisplay::CoverKeep() {
 }
 
 void WalleDisplay::CoverClear() {
+    if (radio_valid_.load()) {
+        return;   // the picture in the buffers is the station's, not the Spotify cover that is being cleared
+    }
     cover_valid_ = false;
     cover_until_us_ = 0;
+}
+
+// ------------------------------------------------------------------------------------------------------ station cover (the radio station's logo as the music screen's background)
+namespace {
+constexpr int64_t kRadioMusicOffGraceUs = 20 * 1000000LL;   // the music screen may blink off (the radio ducks while Jarvis speaks) this long before the picture is dropped
+}  // namespace
+
+// Before the ribbon and the bars are made, so they lie over the picture. Same parts as the cover wallpaper: the picture and the Wi-Fi icon again (the stock top bar is under the picture).
+void WalleDisplay::CreateRadioArt() {
+    radio_root_ = MakeBox(lv_layer_top(), 0, 0, width_, height_, 0x000000, 0);
+    radio_img_ = lv_image_create(radio_root_);
+    lv_obj_set_pos(radio_img_, 0, 0);
+    lv_obj_remove_flag(radio_img_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(radio_img_, LV_OBJ_FLAG_SCROLLABLE);
+    radio_wifi_ = MakeLabel(radio_root_, &BUILTIN_ICON_FONT, 0xffffff, "");
+    CreateWifiBars(radio_wifi_, radio_wifi_bars_);
+    lv_obj_add_flag(radio_root_, LV_OBJ_FLAG_HIDDEN);
+}
+
+bool WalleDisplay::RadioShow() {
+    if (cover_stage_ == nullptr || radio_img_ == nullptr || width_ != 240 || height_ != 240) {
+        return false;
+    }
+    if (!music_screen_shown_.load()) {
+        return false;   // the radio picture only goes into the buffers while the music screen is up (a Spotify cover may still be using them); the sender tries again
+    }
+    DisplayLockGuard lock(this);
+    if (!EnsureCoverBuf()) {
+        return false;
+    }
+    memcpy(cover_buf_, cover_stage_, kCoverBytes);
+    lv_obj_invalidate(radio_img_);
+    cover_valid_ = false;   // whichever source sent last wins: a Spotify cover that was still held is gone, the buffer is the station's now
+    cover_until_us_ = 0;
+    radio_music_off_us_ = 0;
+    radio_valid_ = true;
+    return true;
+}
+
+void WalleDisplay::RadioClear() {
+    radio_valid_ = false;
+}
+
+// LVGL timer (display lock held). The station cover shows only over the music screen, with the setting "station cover"; with another music picture chosen it stays held
+// (so changing the setting back shows it at once); it is dropped when the music screen has been gone for a while, which also makes the sender bring it again.
+void WalleDisplay::UpdateRadioArt() {
+    if (radio_root_ == nullptr) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (radio_valid_.load()) {
+        if (music_screen_shown_.load()) {
+            radio_music_off_us_ = 0;
+        } else if (radio_music_off_us_ == 0) {
+            radio_music_off_us_ = now;
+        } else if (now - radio_music_off_us_ > kRadioMusicOffGraceUs) {
+            radio_valid_ = false;
+            radio_music_off_us_ = 0;
+        }
+    }
+    const bool want = radio_valid_.load() && music_screen_shown_.load() && music_icon_.load() == kStationIcon && !blank_ && !clock_shown_ &&
+                      !qr_shown_.load() && !game_shown_.load();
+    if (want == radio_shown_.load()) {
+        return;
+    }
+    radio_shown_ = want;
+    if (want) {
+        PlaceWifiCorner();
+        PaintWifiBars();
+        SetShown(radio_root_, true);
+        if (status_dot_ != nullptr) {
+            lv_obj_move_foreground(status_dot_);
+        }
+        if (mute_on_) {
+            PlaceMuteIcon();
+        }
+    } else {
+        SetShown(radio_root_, false);
+    }
 }
 
 // LVGL timer (display lock held). The cover shows while the robot is idle and has a fresh picture, and never over the clock, the nap screen, a QR page, the game or the music screen.

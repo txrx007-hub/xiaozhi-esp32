@@ -21,6 +21,7 @@
 
 #include "board.h"
 #include "display.h"
+#include "freeze_guard.h"
 #include "esp_jpeg_common.h"
 #include "esp_video.h"
 #include "esp_video_ioctl.h"
@@ -1533,6 +1534,7 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
     }
     http->SetHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
     http->SetHeader("Transfer-Encoding", "chunked");
+    freeze_guard::Step("photo: connecting to the vision server");
     if (auto opened = http->Open("POST", explain_url_); !opened) {
         ESP_LOGE(TAG, "Failed to connect to explain URL: %s", opened.error().ToString().c_str());
         drain_jpeg_queue();
@@ -1575,6 +1577,7 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
     }
 
     // 第三块：JPEG数据
+    freeze_guard::Step("photo: uploading");
     size_t total_sent = 0;
     bool saw_terminator = false;
     while (true) {
@@ -1630,6 +1633,7 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
         return std::unexpected("Failed to upload photo");
     }
 
+    freeze_guard::Step("photo: waiting for the answer");
     auto status_code = http->GetStatusCode();
     if (!status_code) {
         ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());

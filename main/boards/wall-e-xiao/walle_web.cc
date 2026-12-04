@@ -3,6 +3,7 @@
 
 #include "walle_web.h"
 #include "walle_net.h"
+#include "freeze_guard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -263,6 +264,10 @@ esp_err_t GetStatusHandler(httpd_req_t* req) {
     }
     cJSON_AddNumberToObject(root, "uptime_s", esp_timer_get_time() / 1000000);
     cJSON_AddStringToObject(root, "reset_reason", ResetReasonName(esp_reset_reason()));  // why this run started (the backend's robot-health card shows it)
+    // Freeze reports of the main task (firmware 145 and newer, see freeze_guard.h): count since first use, the last report in plain words and its backtrace (addresses for addr2line).
+    cJSON_AddNumberToObject(root, "freeze_count", freeze_guard::FreezeCount());
+    cJSON_AddStringToObject(root, "last_freeze", freeze_guard::LastReport().c_str());
+    cJSON_AddStringToObject(root, "last_freeze_bt", freeze_guard::LastBacktrace().c_str());
     if (auto* codec = board.walle_codec(); codec != nullptr) {
         cJSON_AddBoolToObject(root, "muted", codec->mic_muted());   // the Mute button of the page and the app
     }

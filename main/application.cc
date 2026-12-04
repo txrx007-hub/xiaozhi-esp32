@@ -6,6 +6,7 @@
 #include "board.h"
 #include "cjson_utils.h"
 #include "display.h"
+#include "freeze_guard.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
@@ -193,6 +194,8 @@ void Application::Run() {
     if (esp_task_wdt_reconfigure(&wdt_config) == ESP_OK && esp_task_wdt_add(nullptr) == ESP_OK) {
         ESP_LOGI(TAG, "Main task watchdog on: 90 s");
     }
+    // WALL-E: the 90 s watchdog's core dump did not get written on 4 Dec 2026 (reset part-way): the freeze guard saves its own plain report at 75 s (see freeze_guard.h).
+    freeze_guard::Start();
 
     const EventBits_t ALL_EVENTS =
         MAIN_EVENT_SCHEDULE | MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_WAKE_WORD_DETECTED |
@@ -204,6 +207,8 @@ void Application::Run() {
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, pdMS_TO_TICKS(5000));   // not forever: the watchdog below is fed on every turn
         esp_task_wdt_reset();
+        freeze_guard::Fed();
+        freeze_guard::Step("main loop");
 
         if (bits & MAIN_EVENT_ERROR) {
             if (GetDeviceState() == kDeviceStateNotifying) {
@@ -227,6 +232,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_STATE_CHANGED) {
+            freeze_guard::Step("state change");
             HandleStateChangedEvent();
         }
 
@@ -256,6 +262,11 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
+            // WALL-E: at most 25 packets (1.5 s of voice) per turn. On a weak link each send can be slow; draining the whole
+            // queue in one go while the codec keeps refilling it could keep the main task in this loop for good (no watchdog
+            // feed, nothing else handled). The rest is sent on the next turn.
+            freeze_guard::Step("sending voice to the server");
+            int sent_this_turn = 0;
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
@@ -266,10 +277,15 @@ void Application::Run() {
                         ;
                     break;
                 }
+                if (++sent_this_turn >= 25) {
+                    xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);   // more may wait: come back on the next turn
+                    break;
+                }
             }
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
+            freeze_guard::Step("wake word");
             HandleWakeWordDetectedEvent();
         }
 
@@ -285,11 +301,13 @@ void Application::Run() {
             auto tasks = std::move(main_tasks_);
             lock.unlock();
             for (auto& task : tasks) {
+                freeze_guard::Step("scheduled job");   // MCP tool calls name themselves (mcp_server.cc)
                 task();
             }
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+            freeze_guard::Step("clock tick");
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();

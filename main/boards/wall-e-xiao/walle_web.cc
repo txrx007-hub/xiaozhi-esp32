@@ -16,6 +16,7 @@
 #include <string>
 
 #include <cJSON.h>
+#include <esp_core_dump.h>
 #include <esp_heap_caps.h>
 #include <driver/usb_serial_jtag.h>
 #include <esp_http_server.h>
@@ -227,6 +228,79 @@ static const char* ResetReasonName(esp_reset_reason_t reason) {
     }
 }
 
+// The last crash, read from the core dump in flash (revision 147 and newer), so a crash on battery can be read over Wi-Fi without the USB cable.
+// The dump stays until the next crash overwrites it: crash_elf tells which build it came from (the first 16 characters of the app ELF SHA-256,
+// as esptool image-info shows them); decode crash_bt with addr2line and that build's xiaozhi.elf. Read once, by a short-lived task of its own
+// (Start() runs on the Wi-Fi event task and the status on the web server's 4 KB task: neither has stack to spare for the flash read).
+struct CrashSummary {
+    std::atomic<bool> done{false};   // the status shows the fields only once the reading task has finished
+    bool read = false;
+    std::string dump = "not read", task, reason, pc, bt, vaddr, elf;
+    int cause = -1;
+};
+static CrashSummary s_crash;
+
+static void ReadCrashSummary() {
+    auto& c = s_crash;
+    if (!c.read) {
+        c.read = true;
+        auto* s = static_cast<esp_core_dump_summary_t*>(heap_caps_calloc(1, sizeof(esp_core_dump_summary_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        const esp_err_t check = esp_core_dump_image_check();
+        if (check == ESP_ERR_NOT_FOUND || check == ESP_ERR_INVALID_SIZE) {
+            c.dump = "none";
+        } else if (check != ESP_OK) {
+            c.dump = std::string("unreadable: ") + esp_err_to_name(check);
+        } else if (s == nullptr) {
+            c.dump = "unreadable: no memory";
+        } else if (esp_err_t err = esp_core_dump_get_summary(s); err != ESP_OK) {
+            c.dump = std::string("unreadable: ") + esp_err_to_name(err);
+        } else {
+            c.dump = "ok";
+            c.task = std::string(s->exc_task, strnlen(s->exc_task, sizeof(s->exc_task)));
+            char buf[160] = {};
+            if (esp_core_dump_get_panic_reason(buf, sizeof(buf)) == ESP_OK) {
+                c.reason = buf;
+            }
+            char hex[16];
+            snprintf(hex, sizeof(hex), "0x%08lx", (unsigned long)s->exc_pc);
+            c.pc = hex;
+            const uint32_t depth = std::min<uint32_t>(s->exc_bt_info.depth, 16);
+            for (uint32_t i = 0; i < depth; ++i) {
+                snprintf(hex, sizeof(hex), "%s0x%08lx", i ? "," : "", (unsigned long)s->exc_bt_info.bt[i]);
+                c.bt += hex;
+            }
+            if (s->exc_bt_info.corrupted) {
+                c.bt += " (corrupted)";
+            }
+            c.cause = (int)s->ex_info.exc_cause;
+            snprintf(hex, sizeof(hex), "0x%08lx", (unsigned long)s->ex_info.exc_vaddr);
+            c.vaddr = hex;
+            c.elf = std::string(reinterpret_cast<const char*>(s->app_elf_sha256), strnlen(reinterpret_cast<const char*>(s->app_elf_sha256), sizeof(s->app_elf_sha256)));
+            ESP_LOGW("WalleWeb", "Last crash: task %s, %s, pc %s, backtrace %s, build %s", c.task.c_str(), c.reason.c_str(), c.pc.c_str(), c.bt.c_str(), c.elf.c_str());
+        }
+        heap_caps_free(s);
+    }
+    c.done = true;
+}
+
+static void AddCrashSummary(cJSON* root) {
+    const auto& c = s_crash;
+    if (!c.done) {
+        cJSON_AddStringToObject(root, "crash_dump", "not read yet");
+        return;
+    }
+    cJSON_AddStringToObject(root, "crash_dump", c.dump.c_str());   // none, ok, or why it could not be read
+    if (c.dump == "ok") {
+        cJSON_AddStringToObject(root, "crash_task", c.task.c_str());
+        cJSON_AddStringToObject(root, "crash_reason", c.reason.c_str());
+        cJSON_AddStringToObject(root, "crash_pc", c.pc.c_str());
+        cJSON_AddStringToObject(root, "crash_bt", c.bt.c_str());
+        cJSON_AddNumberToObject(root, "crash_cause", c.cause);   // Xtensa EXCCAUSE (e.g. 28 = load from a bad address, 29 = store to a bad address)
+        cJSON_AddStringToObject(root, "crash_vaddr", c.vaddr.c_str());
+        cJSON_AddStringToObject(root, "crash_elf", c.elf.c_str());
+    }
+}
+
 esp_err_t GetStatusHandler(httpd_req_t* req) {
     auto& board = WallEBoard::Get();
     auto& wifi = WifiManager::GetInstance();
@@ -268,6 +342,7 @@ esp_err_t GetStatusHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "freeze_count", freeze_guard::FreezeCount());
     cJSON_AddStringToObject(root, "last_freeze", freeze_guard::LastReport().c_str());
     cJSON_AddStringToObject(root, "last_freeze_bt", freeze_guard::LastBacktrace().c_str());
+    AddCrashSummary(root);
     if (auto* codec = board.walle_codec(); codec != nullptr) {
         cJSON_AddBoolToObject(root, "muted", codec->mic_muted());   // the Mute button of the page and the app
     }
@@ -1177,6 +1252,11 @@ void Start() {
     walle_net::Start();  // the packet counters begin as soon as Wi-Fi is up (and keep counting when this server restarts)
     if (s_server != nullptr) {
         return;
+    }
+    static bool crash_task_started = false;
+    if (!crash_task_started) {
+        crash_task_started = true;
+        xTaskCreate([](void*) { ReadCrashSummary(); vTaskDelete(nullptr); }, "crash_read", 6144, nullptr, 2, nullptr);
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;

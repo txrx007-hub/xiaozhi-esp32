@@ -37,7 +37,10 @@ constexpr float kMedium = 0.30f;
 constexpr int kSmallPower = 80;
 constexpr int kMaxLooks = 4;           // "look at me": at most four pictures; each is inspected first, then the robot decides where (and how far) to turn
 constexpr int64_t kFreshUs = 1500 * 1000;   // a camera queue untouched for longer than this holds old frames: the next look takes all three
-constexpr float kSearchShift = 1.0f;   // each search step turns the picture by about this much (half the field of view)
+constexpr float kPanShift = 0.5f;      // no face in the first picture: pan this far to one side, then as far to the other, then back (0.5 = a quarter of the picture)
+constexpr int kPanMinMs = 200;
+constexpr int kPanMaxMs = 2000;   // the swing across (both sides) is twice as long as the first step
+constexpr int64_t kSeenSideUs = 60LL * 1000 * 1000;   // the side a face was last seen on only steers the pan for this long
 constexpr float kSeedGain = 0.0007f;   // measured on this robot at 100%: about 0.34 of the picture in 500 ms
 constexpr float kMinGain = 0.0003f;
 constexpr float kMaxGain = 0.0020f;
@@ -68,7 +71,8 @@ std::unique_ptr<Http> g_retired;     // the previous look's HTTP client, freed o
 float g_gain = kSeedGain;            // learned: picture widths (x units) per millisecond of turning at 100% power
 int64_t g_last_look_us = 0;          // when the camera was last asked for a look
 bool g_stale_view = false;           // the wheels turned since the last look: the camera queue still holds frames from before the turn
-int g_seen_side = 0;                 // which side the face was last seen on: -1 left, +1 right (where a search starts)
+int g_seen_side = 0;                 // which side the face was last seen on: -1 left, +1 right (where a pan starts)
+int64_t g_seen_us = 0;               // when that was
 
 // The turn that was just made, kept until the next look shows what it did.
 struct Pending {
@@ -177,6 +181,7 @@ bool Turn(const Face& face, const Plan& plan) {
     }
     g_pending = {true, face.x, face.width, ms, plan.power, NowUs()};
     g_seen_side = direction;
+    g_seen_us = NowUs();
     return true;
 }
 
@@ -321,6 +326,27 @@ std::expected<std::string, std::string> FaceMe() {
     } eyes_back;
     bool turned = false;
     bool seen = false;
+    // Nobody in the first picture: a small pan. A little to one side (where a face was seen in the last minute, else right), look; as far to the other side,
+    // look; then back to where Jarvis started. Never a long turn one way. A face in any of those pictures ends the pan: the normal turn to it takes over.
+    const int pan_side = (g_seen_side != 0 && g_seen_us != 0 && NowUs() - g_seen_us < kSeenSideUs) ? g_seen_side : 1;
+    const float pan_targets[] = {pan_side * kPanShift, -pan_side * kPanShift};
+    int pan_step = 0;
+    float pan_pos = 0;   // where the pan has turned to, in picture units (+ = right, 0 = where Jarvis started)
+    auto pan_to = [&](float target) {
+        const float move = target - pan_pos;
+        if (std::fabs(move) < 0.01f) {
+            return true;
+        }
+        const int power = std::min(WalleSettings::GetInstance().GetInt("face_power"), kSmallPower);
+        const int ms = std::clamp(static_cast<int>(std::fabs(move) / (g_gain * power / 100.0f)), kPanMinMs, kPanMaxMs);
+        ESP_LOGI(TAG, "Pan: %+.2f -> %+.2f (%d ms at %d%%)", pan_pos, target, ms, power);
+        if (!Pulse(move > 0 ? 1 : -1, ms, power)) {
+            return false;
+        }
+        pan_pos = target;
+        vTaskDelay(pdMS_TO_TICKS(kSettleMs));
+        return true;
+    };
     for (int look = 1; look <= kMaxLooks; ++look) {
         auto face = Look();
         if (!face) {
@@ -332,21 +358,23 @@ std::expected<std::string, std::string> FaceMe() {
             if (seen) {
                 return std::string("I turned, but now I cannot see your face. Step in front of me.");
             }
-            if (look == kMaxLooks) {
-                break;   // the last picture: nothing left to look at after another turn
+            ESP_LOGI(TAG, "Picture %d of %d: no face in view", look, kMaxLooks);
+            if (pan_step < 2 && look < kMaxLooks) {
+                if (!pan_to(pan_targets[pan_step++])) {
+                    return std::unexpected("Stopped while turning.");
+                }
+                turned = true;
+                continue;
             }
-            // Nobody in the picture: turn on the spot (towards the side where a face was last seen, else to the right) and look again.
-            const int ms = std::clamp(static_cast<int>(kSearchShift / g_gain), 500, 1800);
-            ESP_LOGI(TAG, "Picture %d of %d: no face in view: searching (%d ms)", look, kMaxLooks, ms);
-            if (!Pulse(g_seen_side != 0 ? g_seen_side : 1, ms, WalleSettings::GetInstance().GetInt("face_power"))) {
+            // both sides seen, nobody there: back to where Jarvis started
+            if (!pan_to(0)) {
                 return std::unexpected("Stopped while turning.");
             }
-            turned = true;
-            vTaskDelay(pdMS_TO_TICKS(kSettleMs));
-            continue;
+            break;
         }
         seen = true;
         g_seen_side = face->x > 0 ? 1 : -1;
+        g_seen_us = NowUs();
         const Plan plan = PlanTurn(face->x);
         ESP_LOGI(TAG, "Picture %d of %d: face at %.2f (width %.2f, %d seen): %d ms at %d%%", look, kMaxLooks, face->x, face->width, face->count, plan.ms, plan.power);
         if (plan.ms == 0) {

@@ -9,8 +9,9 @@
 // A look is one picture sent to the own server (POST /mcp/vision/face on the OTA address' host), which answers where the biggest face is.
 // The turn is worked out by the robot: its duration follows from how far off-centre the face is and from the turning speed the robot has learned from its own
 // earlier turns; the power is face_power (80% for small corrections, never lower); the margin before it turns at all is face_deadzone.
-//   FaceMe()   one-shot "look at me": at most four pictures. Each one is inspected first, then the robot decides where and how far to turn (towards the face, or on the spot to search
-//              when there is no face in it), and takes the next picture, until the face is in the middle.
+//   FaceMe()   one-shot "look at me": at most four pictures. Each one is inspected first, then the robot decides where and how far to turn (towards the face), and takes the next picture,
+//              until the face is in the middle. No face in the first picture: a small pan (a quarter of the picture to one side, look, as far to the other side,
+//              look, back to the start), never a long turn one way.
 //   follow     the follow_mode setting: a background task repeats a look every follow_ms while Jarvis is idle.
 //   eyes       the eyes_follow setting: the same looks, but Jarvis stays where it is and only the eyes on the screen slide towards the face (eyes_range pixels at most,
 //              eyes_invert swaps left and right). Follow mode and Face me use the eyes too, whatever eyes_follow says: the eyes look at the face, then the wheels turn to it.

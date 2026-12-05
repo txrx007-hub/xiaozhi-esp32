@@ -17,6 +17,7 @@
 
 #include <cJSON.h>
 #include <esp_core_dump.h>
+#include <esp_app_desc.h>
 #include <esp_heap_caps.h>
 #include <driver/usb_serial_jtag.h>
 #include <esp_http_server.h>
@@ -237,6 +238,8 @@ struct CrashSummary {
     bool read = false;
     std::string dump = "not read", task, reason, pc, bt, vaddr, elf;
     int cause = -1;
+    bool old = false;    // the dump came from another firmware build (an older crash, already looked at): not this build's
+    bool fresh = false;  // this boot was caused by a crash (panic or watchdog), so the dump is from just before it
 };
 static CrashSummary s_crash;
 
@@ -276,7 +279,12 @@ static void ReadCrashSummary() {
             snprintf(hex, sizeof(hex), "0x%08lx", (unsigned long)s->ex_info.exc_vaddr);
             c.vaddr = hex;
             c.elf = std::string(reinterpret_cast<const char*>(s->app_elf_sha256), strnlen(reinterpret_cast<const char*>(s->app_elf_sha256), sizeof(s->app_elf_sha256)));
-            ESP_LOGW("WalleWeb", "Last crash: task %s, %s, pc %s, backtrace %s, build %s", c.task.c_str(), c.reason.c_str(), c.pc.c_str(), c.bt.c_str(), c.elf.c_str());
+            char me[APP_ELF_SHA256_SZ] = {};
+            esp_app_get_elf_sha256(me, sizeof(me));
+            c.old = !c.elf.empty() && strncmp(me, c.elf.c_str(), c.elf.size()) != 0;
+            const esp_reset_reason_t why = esp_reset_reason();
+            c.fresh = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
+            ESP_LOGW("WalleWeb", "Last crash%s: task %s, %s, pc %s, backtrace %s, build %s", c.old ? " (older build)" : "", c.task.c_str(), c.reason.c_str(), c.pc.c_str(), c.bt.c_str(), c.elf.c_str());
         }
         heap_caps_free(s);
     }
@@ -298,6 +306,8 @@ static void AddCrashSummary(cJSON* root) {
         cJSON_AddNumberToObject(root, "crash_cause", c.cause);   // Xtensa EXCCAUSE (e.g. 28 = load from a bad address, 29 = store to a bad address)
         cJSON_AddStringToObject(root, "crash_vaddr", c.vaddr.c_str());
         cJSON_AddStringToObject(root, "crash_elf", c.elf.c_str());
+        cJSON_AddBoolToObject(root, "crash_old", c.old);       // true = from another firmware build than the one running now
+        cJSON_AddBoolToObject(root, "crash_fresh", c.fresh);   // true = this boot came right after that crash
     }
 }
 

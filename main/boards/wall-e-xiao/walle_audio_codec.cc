@@ -114,14 +114,21 @@ int WalleAudioCodec::Read(int16_t* dest, int samples) {
     int32_t peak = 0;
     uint64_t sum_squares = 0;
     uint32_t clipped = 0;
+    // Soft limiter (rev 149): above kKnee (about -3 dBFS) the level is bent smoothly towards full scale instead of being cut flat. In the week up to
+    // 6 Dec 2026 a quarter of the conversation minutes hit full scale (peak median -6 dBFS while talking, 18 dB gain): flat-topped speech is what the
+    // ears (ASR) hear worst. Quiet speech and the wake word keep the full gain. "clipped" still counts the samples that went over full scale.
+    constexpr int32_t kKnee = 23170;                 // 0.707 of full scale
+    constexpr int32_t kRoom = INT16_MAX - kKnee;     // what is left above the knee
     for (int i = 0; i < n; ++i) {
         int32_t v = muted ? 0 : (static_cast<int32_t>(dest[i]) * q8) >> 8;
-        if (v > INT16_MAX) {
-            v = INT16_MAX;
-            ++clipped;
-        } else if (v < -INT16_MAX) {
-            v = -INT16_MAX;
-            ++clipped;
+        const int32_t a = std::abs(v);
+        if (a > kKnee) {
+            if (a > INT16_MAX) {
+                ++clipped;
+            }
+            const int64_t over = a - kKnee;
+            const int32_t bent = kKnee + static_cast<int32_t>(over * kRoom / (over + kRoom));   // reaches full scale only at infinity
+            v = v < 0 ? -bent : bent;
         }
         dest[i] = static_cast<int16_t>(v);
         const int32_t magnitude = std::abs(v);

@@ -640,6 +640,7 @@ void WalleDisplay::UpdateRibbon() {
     const Ribbon mode = ribbon_mode_.load();
     UpdateGameScreen();   // the tic-tac-toe board (a no-op while no game is on)
     UpdateCoverScreen();  // the Spotify cover wallpaper (a no-op while the voice server sends none)
+    UpdateSweep();        // the radar sweep over the cover (a no-op while none is asked for)
     UpdateTickerScreen(); // the scrolling ticker (a no-op while the voice server sends none)
     const bool game_up = game_shown_.load();
     if (ribbon_ == nullptr || spectrum_root_ == nullptr) {
@@ -2269,6 +2270,15 @@ void WalleDisplay::CreateCover() {
     lv_obj_set_pos(cover_img_, 0, 0);
     lv_obj_remove_flag(cover_img_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(cover_img_, LV_OBJ_FLAG_SCROLLABLE);
+    // The radar sweep's layer (see CoverSweep): over the picture, under the Wi-Fi icon and the state line made next. Transparent, hidden until a sweep is asked for.
+    sweep_obj_ = lv_obj_create(cover_root_);
+    lv_obj_remove_style_all(sweep_obj_);
+    lv_obj_set_pos(sweep_obj_, 0, 0);
+    lv_obj_set_size(sweep_obj_, width_, height_);
+    lv_obj_remove_flag(sweep_obj_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(sweep_obj_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(sweep_obj_, SweepDrawCb, LV_EVENT_DRAW_MAIN, this);
+    lv_obj_add_flag(sweep_obj_, LV_OBJ_FLAG_HIDDEN);
     cover_wifi_ = MakeLabel(cover_root_, &BUILTIN_ICON_FONT, 0xffffff, "");   // the Wi-Fi icon again, over the picture
     CreateWifiBars(cover_wifi_, cover_wifi_bars_);
     PaintWifiBars();
@@ -2281,6 +2291,134 @@ void WalleDisplay::CreateCover() {
     lv_obj_align(cover_status_, LV_ALIGN_TOP_MID, 0, 8);
     lv_obj_add_flag(cover_status_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(cover_root_, LV_OBJ_FLAG_HIDDEN);
+}
+
+// ------------------------------------------------------------------------------------------------------ radar sweep over the cover (firmware 151)
+namespace {
+// The leading line plus four bands of fading green behind it: from / to in tenths of a degree behind the line, and the band's opacity. Each band is one triangle from the
+// middle (its outer edge a chord: for the widest band, 16 degrees at r = 110, at most 1 px inside the circle).
+struct SweepBand {
+    int from10;
+    int to10;
+    lv_opa_t opa;
+};
+constexpr SweepBand kSweepBands[] = {{0, 60, 120}, {60, 140, 78}, {140, 260, 44}, {260, 420, 20}};
+constexpr int kSweepEdges10[] = {0, 60, 140, 260, 420};
+constexpr int kSweepInner = 7;   // the bright line starts this far out, so the home dot in the middle stays visible
+constexpr int kSweepPad = 3;     // anti-aliasing and line width around the drawn shapes
+
+void SweepPoint(int cx, int cy, int r, int deg10, lv_point_precise_t* p) {   // deg10: 0 = up, clockwise
+    const float a = static_cast<float>(deg10) * (3.14159265f / 1800.0f);
+    p->x = static_cast<lv_value_precise_t>(lroundf(static_cast<float>(cx) + static_cast<float>(r) * sinf(a)));
+    p->y = static_cast<lv_value_precise_t>(lroundf(static_cast<float>(cy) - static_cast<float>(r) * cosf(a)));
+}
+
+// The box around everything the sweep draws with its leading line at deg10 (the shapes lie inside the hull of these points).
+lv_area_t SweepArea(int cx, int cy, int r, int deg10) {
+    lv_area_t a = {cx - kSweepPad, cy - kSweepPad, cx + kSweepPad, cy + kSweepPad};
+    for (const int e : kSweepEdges10) {
+        lv_point_precise_t p;
+        SweepPoint(cx, cy, r, deg10 - e, &p);
+        a.x1 = std::min<int32_t>(a.x1, static_cast<int32_t>(p.x) - kSweepPad);
+        a.y1 = std::min<int32_t>(a.y1, static_cast<int32_t>(p.y) - kSweepPad);
+        a.x2 = std::max<int32_t>(a.x2, static_cast<int32_t>(p.x) + kSweepPad);
+        a.y2 = std::max<int32_t>(a.y2, static_cast<int32_t>(p.y) + kSweepPad);
+    }
+    return a;
+}
+}  // namespace
+
+void WalleDisplay::CoverSweep(int cx, int cy, int r, int period_ms) {
+    if (r <= 0 || period_ms <= 0) {
+        sweep_spec_ = 0;
+        return;
+    }
+    cx = std::clamp(cx, 0, 239);
+    cy = std::clamp(cy, 0, 239);
+    r = std::clamp(r, 10, 340);
+    period_ms = std::clamp(period_ms, 800, 30000);
+    sweep_spec_ = static_cast<uint64_t>(cx) | (static_cast<uint64_t>(cy) << 16) | (static_cast<uint64_t>(r) << 32) | (static_cast<uint64_t>(period_ms) << 48);
+}
+
+// Called from the display's 40 ms timer: the sweep turns with the clock (so a new picture does not restart it), and only the box it covered before and the box it covers
+// now are drawn again, about 100 x 80 pixels a step instead of the whole screen.
+void WalleDisplay::UpdateSweep() {
+    if (sweep_obj_ == nullptr) {
+        return;
+    }
+    const uint64_t spec = sweep_spec_.load();
+    if (spec == 0 || !cover_shown_.load()) {
+        if (sweep_deg10_ >= 0 || !lv_obj_has_flag(sweep_obj_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(sweep_obj_, LV_OBJ_FLAG_HIDDEN);   // (hiding it draws the picture clean again)
+            sweep_deg10_ = -1;
+        }
+        return;
+    }
+    const int cx = static_cast<int>(spec & 0xffff);
+    const int cy = static_cast<int>((spec >> 16) & 0xffff);
+    const int r = static_cast<int>((spec >> 32) & 0xffff);
+    const int period = std::max(1, static_cast<int>((spec >> 48) & 0xffff));
+    const int64_t ms = esp_timer_get_time() / 1000;
+    const int deg10 = static_cast<int>((ms % period) * 3600 / period);
+    const bool moved_centre = cx != sweep_cx_ || cy != sweep_cy_ || r != sweep_r_;
+    if (deg10 == sweep_deg10_ && !moved_centre) {
+        return;
+    }
+    const bool fresh = sweep_deg10_ < 0 || moved_centre;
+    sweep_cx_ = cx;
+    sweep_cy_ = cy;
+    sweep_r_ = r;
+    sweep_period_ms_ = period;
+    const lv_area_t now_area = SweepArea(cx, cy, r, deg10);
+    if (fresh) {
+        sweep_deg10_ = deg10;
+        sweep_area_ = now_area;
+        if (lv_obj_has_flag(sweep_obj_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_remove_flag(sweep_obj_, LV_OBJ_FLAG_HIDDEN);   // (showing it draws the whole layer once)
+        } else {
+            lv_obj_invalidate(sweep_obj_);
+        }
+        return;
+    }
+    lv_area_t both = sweep_area_;
+    both.x1 = std::min(both.x1, now_area.x1);
+    both.y1 = std::min(both.y1, now_area.y1);
+    both.x2 = std::max(both.x2, now_area.x2);
+    both.y2 = std::max(both.y2, now_area.y2);
+    sweep_deg10_ = deg10;
+    sweep_area_ = now_area;
+    lv_obj_invalidate_area(sweep_obj_, &both);
+}
+
+void WalleDisplay::SweepDrawCb(lv_event_t* e) {
+    auto* self = static_cast<WalleDisplay*>(lv_event_get_user_data(e));
+    if (self == nullptr || self->sweep_deg10_ < 0) {
+        return;
+    }
+    lv_layer_t* layer = lv_event_get_layer(e);
+    const int cx = self->sweep_cx_;
+    const int cy = self->sweep_cy_;
+    const int r = self->sweep_r_;
+    const int lead = self->sweep_deg10_;
+    lv_draw_triangle_dsc_t tri;
+    lv_draw_triangle_dsc_init(&tri);
+    tri.color = lv_color_hex(0x22e05a);
+    for (const auto& band : kSweepBands) {
+        tri.opa = band.opa;
+        tri.p[0].x = cx;
+        tri.p[0].y = cy;
+        SweepPoint(cx, cy, r, lead - band.from10, &tri.p[1]);
+        SweepPoint(cx, cy, r, lead - band.to10, &tri.p[2]);
+        lv_draw_triangle(layer, &tri);
+    }
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.color = lv_color_hex(0x8dffad);
+    line.width = 2;
+    line.opa = LV_OPA_COVER;
+    SweepPoint(cx, cy, kSweepInner, lead, &line.p1);
+    SweepPoint(cx, cy, r, lead, &line.p2);
+    lv_draw_line(layer, &line);
 }
 
 uint8_t* WalleDisplay::CoverStage() {
@@ -2342,6 +2480,7 @@ void WalleDisplay::CoverKeep() {
 }
 
 void WalleDisplay::CoverClear() {
+    sweep_spec_ = 0;
     if (radio_valid_.load()) {
         return;   // the picture in the buffers is the station's, not the Spotify cover that is being cleared
     }

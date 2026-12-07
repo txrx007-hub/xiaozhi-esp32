@@ -989,6 +989,9 @@ esp_err_t PostTickerHandler(httpd_req_t* req) {
 //   POST /api/cover?keep=1     no body: the picture goes on (it goes by itself 45 s after the last picture or keep); answers {"ok": false, "message": "no picture"} when the robot has none, so the
 //                              sender knows to send the picture again (after a restart of the robot, or when the picture was cleared)
 //   POST /api/cover?clear=1    no body: the music stopped, the picture goes
+//   POST /api/cover?sweep=cx,cy,r,period_ms   body = the picture, as above, plus a green radar sweep the robot turns over it by itself (one turn per period_ms, line length r,
+//                              around the pixel cx, cy; firmware 151 and newer, the answer then has "sweep": true). The live plane radar of the voice server (setup/planes.py) sends a
+//                              new picture every few seconds with the same sweep, which keeps turning without a jump. A picture without it, or ?clear=1, stops the sweep.
 // The picture only shows while the robot is idle (not in a conversation, no clock, no nap, no game, no music screen). Answer {"ok": true, "shown": bool}.
 esp_err_t PostCoverHandler(httpd_req_t* req) {
     WalleDisplay* display = WallEBoard::Get().walle_display();
@@ -998,9 +1001,17 @@ esp_err_t PostCoverHandler(httpd_req_t* req) {
         cJSON_AddStringToObject(out, "message", "no screen");
         return SendJson(req, out);
     }
-    char query[32] = {};
+    char query[48] = {};
     httpd_req_get_url_query_str(req, query, sizeof(query));
     char val[4] = {};
+    int sweep[4] = {0, 0, 0, 3000};   // cx, cy, r, period_ms (r 0 = no sweep)
+    {
+        char sv[32] = {};
+        if (httpd_query_key_value(query, "sweep", sv, sizeof(sv)) == ESP_OK &&
+            sscanf(sv, "%d,%d,%d,%d", &sweep[0], &sweep[1], &sweep[2], &sweep[3]) < 3) {
+            sweep[2] = 0;
+        }
+    }
     if (httpd_query_key_value(query, "clear", val, sizeof(val)) == ESP_OK) {
         display->CoverClear();
         cJSON_AddBoolToObject(out, "ok", true);
@@ -1060,7 +1071,9 @@ esp_err_t PostCoverHandler(httpd_req_t* req) {
     const bool ok = display->CoverShow();
     cJSON_AddBoolToObject(out, "ok", ok);
     if (ok) {
+        display->CoverSweep(sweep[0], sweep[1], sweep[2], sweep[2] > 0 ? sweep[3] : 0);   // a picture without ?sweep stops it
         cJSON_AddBoolToObject(out, "shown", display->CoverUp());
+        cJSON_AddBoolToObject(out, "sweep", display->CoverSweepOn());
     }
     return SendJson(req, out);
 }

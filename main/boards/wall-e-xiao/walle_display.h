@@ -163,6 +163,11 @@ public:
     void CoverKeep();          // the same picture goes on for another while
     void CoverClear();         // the picture is over
     bool CoverUp() const { return cover_shown_.load(); }
+    // Radar sweep over the cover (firmware 151): a green line turning clockwise around (cx, cy) with a fading trail, drawn by the robot over the picture, so the voice server's
+    // live plane radar looks alive without sending pictures many times a second (it sends a new picture every few seconds for the plane positions). r = length of the line in
+    // pixels, period_ms = one turn. Set with POST /api/cover?sweep=cx,cy,r,period_ms together with the picture; a picture without it, ?clear=1 and the end of the cover stop it.
+    void CoverSweep(int cx, int cy, int r, int period_ms);
+    bool CoverSweepOn() const { return sweep_spec_.load() != 0; }
 
     // Station cover (POST /api/radiocover, see walle_web.cc and setup/radiocover.py in the backend): while the RADIO plays and the setting music_icon is "station cover", the radio
     // station's logo fills the whole screen behind the music screen (the Wi-Fi icon, the status dot, the mute icon and the Winamp bars lie over it). It is its own slot: it never touches
@@ -294,6 +299,8 @@ private:
     // The cover wallpaper (see CoverShow): a full-screen box on the top layer with the picture and a copy of the Wi-Fi icon, under the mute icon and the status dot.
     void CreateCover();
     void UpdateCoverScreen();   // LVGL timer: shows and hides the cover
+    void UpdateSweep();         // LVGL timer: turns the radar sweep while the cover is up (see CoverSweep), redrawing only the area the sweep covered and covers now
+    static void SweepDrawCb(lv_event_t* e);   // draws the sweep on its transparent layer (LV_EVENT_DRAW_MAIN)
     void CreateRadioArt();      // created before the ribbon and the bars, so they lie over the station picture
     void UpdateRadioArt();      // LVGL timer: shows and hides the station cover, drops it when the music screen has been gone for a while
     bool EnsureCoverBuf();      // the screen's copy of the picture (allocated on first use), shared by the Spotify cover and the station cover
@@ -332,6 +339,11 @@ private:
     std::atomic<bool> cover_valid_{false};
     std::atomic<bool> cover_shown_{false};
     std::atomic<int64_t> cover_until_us_{0};
+    lv_obj_t* sweep_obj_ = nullptr;           // the sweep's transparent full-screen layer in the cover, over the picture and under the Wi-Fi icon and the state line
+    std::atomic<uint64_t> sweep_spec_{0};     // set by the web task: cx | cy << 16 | r << 32 | period_ms << 48; 0 = no sweep
+    int sweep_cx_ = 0, sweep_cy_ = 0, sweep_r_ = 0, sweep_period_ms_ = 0;   // (LVGL timer only) the sweep being drawn
+    int sweep_deg10_ = -1;                    // (LVGL timer only) the leading line's angle in tenths of a degree (0 = up, clockwise); -1 = not drawn
+    lv_area_t sweep_area_ = {};               // (LVGL timer only) the area the sweep covered when it was drawn last
     std::atomic<bool> conv_busy_{false};        // the robot is listening, thinking or speaking (any status but Standby)
     std::atomic<int64_t> conv_idle_us_{0};      // since when it is in Standby again
     std::function<void(bool)> clock_hook_;

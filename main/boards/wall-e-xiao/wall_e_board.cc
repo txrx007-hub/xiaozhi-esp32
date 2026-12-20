@@ -366,6 +366,7 @@ WalleAudioCodec* WallEBoard::walle_codec() {
         display_->SetMusicIcon(settings.GetInt("music_icon"));
         display_->SetMusicBars(settings.GetBool("music_visualizer"));
         display_->SetSubtitleStyle(settings.GetInt("subtitle_style"));
+        display_->SetClockFace(settings.GetInt("clock_face"));
         display_->SetEyeColor(ParseEyeColor(settings.GetText("eye_color")));
         // Music needs the spectrum for its Winamp bars even when the speaking visualizer is off, unless music_visualizer is off.
         display_->SetMusicHook([c](bool on) {
@@ -795,6 +796,9 @@ void WallEBoard::ApplySetting(const std::string& key) {
         display_->SetMusicIcon(settings.GetInt("music_icon"));
     } else if (key == "subtitle_style") {
         display_->SetSubtitleStyle(settings.GetInt("subtitle_style"));
+    } else if (key == "clock_face") {
+        display_->SetClockFace(settings.GetInt("clock_face"));
+        display_->RefreshIdleClock();
     } else if (key == "music_visualizer") {
         const bool on = settings.GetBool("music_visualizer");
         display_->SetMusicBars(on);
@@ -1120,6 +1124,7 @@ void WallEBoard::Tick() {
             weather_line_ = line;
             display_->SetWeatherLine(line);
         }
+        display_->SetClockWeather(WalleWeather::GetInstance().ClockData());   // the weather face's values (redrawn only when they change)
     }
 
     // QR pages: flip between the codes, and clear the screen after the total time.

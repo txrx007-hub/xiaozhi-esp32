@@ -2138,6 +2138,11 @@ void WalleDisplay::CreateClock() {
     lv_obj_t* hint = MakeLabel(clock_root_, text_font, 0x5fd3c9, "Say \"" WAKE_WORD_NAME "\"");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -10);
 
+    // The two other faces (setting clock_face), each a full-screen box over the base face; the Wi-Fi copy below stays on top of them.
+    CreateWeatherClock();
+    CreateFlipClock();   // all start hidden
+    CreateCityClock();   // the board picks the face from the setting right after the display is made
+
     // The eyes' Wi-Fi icon, repeated on the clock in the same place (placed while the clock shows; the bars are repainted with the eyes' ones)
     clock_wifi_ = MakeLabel(clock_root_, &BUILTIN_ICON_FONT, 0xffffff, "");
     CreateWifiBars(clock_wifi_, clock_wifi_bars_);
@@ -2153,6 +2158,541 @@ void WalleDisplay::SetDigit(int index, int value) {
         lv_obj_set_style_bg_color(clock_segments_[index][s],
                                   lv_color_hex((bits >> s) & 1 ? kClockOn : kClockGhost), 0);
     }
+}
+
+// ---------------------------------------------------------------------------------------------- idle clock faces: weather and flip (setting clock_face)
+namespace {
+constexpr uint32_t kFaceBg = 0x000000;
+constexpr uint32_t kFaceGreen = 0x8be38a;
+constexpr uint32_t kFaceHours = 0xffb020;
+constexpr uint32_t kFaceMinutes = 0xff4a3a;
+constexpr uint32_t kFaceBlue = 0x3d9bff;
+constexpr uint32_t kFaceBarBg = 0x262b36;
+constexpr int kBarX = 28;
+constexpr int kBarW = 92;
+constexpr int kWaveDots = 9;
+constexpr uint32_t kWaveColors[kWaveDots] = {0xff3b30, 0xff8a00, 0xffd60a, 0x5be35b, 0x2ee6d6, 0x3d9bff, 0x7a5cff, 0xd05cff, 0xff4fa3};
+constexpr const char* kWeekdayNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+// A seven-segment digit made of boxes, like the base clock's but of any size; unlit segments are hidden (no ghost segments on these faces).
+void MakeSegDigit(lv_obj_t* parent, int x, int y, int w, int h, int t, uint32_t color, lv_obj_t* out[7]) {
+    const int half = h / 2;
+    const int vertical = half - t - t / 2;
+    const int seg[7][4] = {
+        {x + t, y, w - 2 * t, t},                    // a
+        {x + w - t, y + t, t, vertical},             // b
+        {x + w - t, y + half + t / 2, t, vertical},  // c
+        {x + t, y + h - t, w - 2 * t, t},            // d
+        {x, y + half + t / 2, t, vertical},          // e
+        {x, y + t, t, vertical},                     // f
+        {x + t, y + half - t / 2, w - 2 * t, t},     // g
+    };
+    for (int s = 0; s < 7; ++s) {
+        out[s] = MakeBox(parent, seg[s][0], seg[s][1], seg[s][2], seg[s][3], color, t / 3 + 1);
+    }
+}
+
+void SetSegDigit(lv_obj_t* const seg[7], int value) {
+    const uint8_t bits = (value >= 0 && value <= 9) ? kDigitSegments[value] : 0x40;  // "-"
+    for (int s = 0; s < 7; ++s) {
+        if (seg[s] == nullptr) {
+            continue;
+        }
+        if ((bits >> s) & 1) {
+            lv_obj_remove_flag(seg[s], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(seg[s], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+// WMO weather code -> 0 clear, 1 partly cloudy, 2 cloudy, 3 fog, 4 rain (drizzle, showers), 5 snow, 6 thunder; -1 unknown.
+int WeatherKind(int code) {
+    if (code < 0) return -1;
+    if (code <= 1) return 0;
+    if (code == 2) return 1;
+    if (code == 3) return 2;
+    if (code == 45 || code == 48) return 3;
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return 4;
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return 5;
+    if (code >= 95) return 6;
+    return 2;
+}
+
+const char* WeatherWord(int code) {
+    if (code < 0) return "";
+    if (code <= 1) return "Clear";
+    if (code == 2) return "Partly";
+    if (code == 3) return "Cloudy";
+    if (code == 45 || code == 48) return "Fog";
+    if (code >= 51 && code <= 57) return "Drizzle";
+    if (code >= 61 && code <= 67) return "Rain";
+    if (code >= 71 && code <= 77) return "Snow";
+    if (code >= 80 && code <= 82) return "Showers";
+    if (code == 85 || code == 86) return "Snow";
+    if (code >= 95) return "Storm";
+    return "Cloudy";
+}
+
+// The lightning bolt (lv_line keeps a pointer to its points, so they live here).
+const lv_point_precise_t kBoltPoints[] = {{36, 28}, {28, 38}, {35, 38}, {29, 47}};
+}  // namespace
+
+void WalleDisplay::CreateWeatherClock() {
+    const lv_font_t* small = LV_FONT_DEFAULT;  // static compiled-in fonts only (see CreateClock)
+    const lv_font_t* big = &lv_font_montserrat_20;
+    lv_obj_t* root = MakeBox(clock_root_, 0, 0, width_, height_, kFaceBg, 0);
+    wclock_root_ = root;
+
+    wclock_city_ = MakeLabel(root, big, kFaceGreen, "");
+    lv_label_set_long_mode(wclock_city_, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(wclock_city_, 170, lv_font_get_line_height(big));   // one line: a long name ends in "..." instead of running into the line below
+    lv_obj_set_style_text_align(wclock_city_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(wclock_city_, LV_ALIGN_TOP_MID, 0, 6);
+
+    wclock_info_ = MakeLabel(root, small, 0xffffff, "");
+    lv_label_set_long_mode(wclock_info_, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(wclock_info_, 224, lv_font_get_line_height(small));
+    lv_obj_set_style_text_align(wclock_info_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(wclock_info_, LV_ALIGN_TOP_MID, 0, 34);
+
+    const int digit_x[4] = {6, 46, 90, 130};
+    for (int d = 0; d < 4; ++d) {
+        MakeSegDigit(root, digit_x[d], 60, 34, 68, 8, d < 2 ? kFaceHours : kFaceMinutes, wclock_segments_[d]);
+    }
+
+    wclock_icon_ = MakeBox(root, 170, 50, 66, 48, kFaceBg, 0);
+    wclock_cond_box_ = MakeBox(root, 168, 102, 68, 20, 0xffffff, 4);
+    wclock_cond_ = MakeLabel(wclock_cond_box_, small, 0x000000, "");
+    lv_obj_center(wclock_cond_);
+    wclock_sec_ = MakeLabel(root, big, kFaceBlue, "--");
+    lv_obj_set_pos(wclock_sec_, 190, 128);
+
+    wclock_date_ = MakeLabel(root, big, 0xffffff, "");
+    lv_obj_set_pos(wclock_date_, 8, 142);
+    wclock_wday_ = MakeLabel(root, big, kFaceGreen, "");
+    lv_obj_set_pos(wclock_wday_, 124, 142);
+
+    // thermometer, bar and temperature
+    MakeBox(root, 12, 171, 6, 16, 0xff5a4a, 3);
+    MakeBox(root, 9, 183, 12, 12, 0xff5a4a, 6);
+    MakeBox(root, kBarX, 180, kBarW, 10, kFaceBarBg, 5);
+    wclock_temp_fill_ = MakeBox(root, kBarX, 180, 1, 10, 0xffa030, 5);
+    wclock_temp_text_ = MakeLabel(root, big, 0xffffff, "--");
+    lv_obj_set_pos(wclock_temp_text_, 126, 174);
+    // drop, bar and humidity
+    MakeBox(root, 13, 201, 6, 9, kFaceBlue, 3);
+    MakeBox(root, 10, 205, 12, 12, kFaceBlue, 6);
+    MakeBox(root, kBarX, 207, kBarW, 10, kFaceBarBg, 5);
+    wclock_hum_fill_ = MakeBox(root, kBarX, 207, 1, 10, kFaceBlue, 5);
+    wclock_hum_text_ = MakeLabel(root, big, 0xffffff, "--");
+    lv_obj_set_pos(wclock_hum_text_, 126, 201);
+
+    // the little rainbow wave in the corner (moved by WaveStep only while this face shows)
+    for (int i = 0; i < kWaveDots; ++i) {
+        wclock_wave_[i] = MakeBox(root, 192 + i * 5, 206, 5, 5, kWaveColors[i], 3);
+    }
+    wclock_wave_timer_ = lv_timer_create(WaveStep, 100, this);
+    lv_timer_pause(wclock_wave_timer_);
+
+    lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+    PaintClockWeather();
+}
+
+void WalleDisplay::WaveStep(lv_timer_t* timer) {
+    auto* self = static_cast<WalleDisplay*>(lv_timer_get_user_data(timer));
+    self->wclock_wave_phase_ = (self->wclock_wave_phase_ + 1) % 360;
+    for (int i = 0; i < kWaveDots; ++i) {
+        if (self->wclock_wave_[i] != nullptr) {
+            const float a = self->wclock_wave_phase_ * 0.35f + i * 0.7f;
+            lv_obj_set_y(self->wclock_wave_[i], 205 + static_cast<int>(13.0f * sinf(a)));
+        }
+    }
+}
+
+void WalleDisplay::UpdateWaveTimer() {
+    if (wclock_wave_timer_ == nullptr) {
+        return;
+    }
+    if (clock_shown_ && clock_face_ == 1) {
+        lv_timer_resume(wclock_wave_timer_);
+    } else {
+        lv_timer_pause(wclock_wave_timer_);
+    }
+}
+
+void WalleDisplay::DrawWeatherIcon(int kind, bool day) {
+    if (wclock_icon_ == nullptr || (kind == wclock_icon_kind_ && day == wclock_icon_day_)) {
+        return;
+    }
+    wclock_icon_kind_ = kind;
+    wclock_icon_day_ = day;
+    lv_obj_t* box = wclock_icon_;
+    lv_obj_clean(box);
+    if (kind < 0) {
+        return;
+    }
+    auto sun = [&](int x, int y, int d) {
+        if (!day) {  // a crescent moon: a pale disc with a background disc over its upper right
+            MakeBox(box, x, y, d, d, 0xf0e6aa, LV_RADIUS_CIRCLE);
+            MakeBox(box, x + d / 3, y - d / 6, d * 9 / 10, d * 9 / 10, kFaceBg, LV_RADIUS_CIRCLE);
+            return;
+        }
+        const int cx = x + d / 2, cy = y + d / 2, r = d * 3 / 4;
+        for (int i = 0; i < 8; ++i) {  // rays as dots around the disc
+            const float a = i * 0.785398f;
+            MakeBox(box, cx + static_cast<int>(r * cosf(a)) - 2, cy + static_cast<int>(r * sinf(a)) - 2, 4, 4, 0xffc83c, 2);
+        }
+        MakeBox(box, x, y, d, d, 0xffc83c, LV_RADIUS_CIRCLE);
+    };
+    auto cloud = [&](int x, int y, uint32_t col) {
+        MakeBox(box, x, y + 12, 22, 22, col, LV_RADIUS_CIRCLE);
+        MakeBox(box, x + 12, y, 28, 28, col, LV_RADIUS_CIRCLE);
+        MakeBox(box, x + 28, y + 8, 24, 24, col, LV_RADIUS_CIRCLE);
+        MakeBox(box, x + 10, y + 18, 34, 16, col, 8);
+    };
+    switch (kind) {
+        case 0:
+            sun(day ? 18 : 16, day ? 9 : 8, day ? 30 : 32);
+            break;
+        case 1:
+            sun(day ? 10 : 8, day ? 6 : 4, day ? 22 : 24);
+            cloud(12, 12, 0xdfe6ee);
+            break;
+        case 2:
+            cloud(7, 6, 0xdfe6ee);
+            break;
+        case 3:
+            cloud(7, 0, 0x9aa4ae);
+            for (int i = 0; i < 3; ++i) MakeBox(box, 9, 30 + i * 6, 48, 3, 0xc8d0da, 2);
+            break;
+        case 4:
+            cloud(7, 0, 0xaab2c0);
+            for (int i = 0; i < 3; ++i) MakeBox(box, 18 + i * 12, 37, 3, 9, kFaceBlue, 2);
+            break;
+        case 5:
+            cloud(7, 0, 0xeef2f7);
+            for (int i = 0; i < 3; ++i) MakeBox(box, 17 + i * 12, 39 + (i % 2) * 3, 5, 5, 0xffffff, 3);
+            break;
+        case 6: {
+            cloud(7, 0, 0x7d8592);
+            lv_obj_t* bolt = lv_line_create(box);
+            lv_line_set_points(bolt, kBoltPoints, 4);
+            lv_obj_set_style_line_width(bolt, 3, 0);
+            lv_obj_set_style_line_color(bolt, lv_color_hex(0xffd60a), 0);
+            lv_obj_set_style_line_rounded(bolt, true, 0);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void WalleDisplay::PaintClockWeather() {
+    if (wclock_root_ == nullptr) {
+        return;
+    }
+    const ClockWeather& w = wclock_weather_;
+    char text[48];
+    if (!w.ok) {
+        lv_label_set_text(wclock_city_, "Weather");
+        lv_obj_add_flag(wclock_cond_box_, LV_OBJ_FLAG_HIDDEN);
+        DrawWeatherIcon(-1, true);
+        lv_obj_set_width(wclock_temp_fill_, 1);
+        lv_obj_set_width(wclock_hum_fill_, 1);
+        lv_label_set_text(wclock_temp_text_, "--");
+        lv_label_set_text(wclock_hum_text_, "--");
+        return;
+    }
+    lv_label_set_text(wclock_city_, w.place.c_str());
+    lv_label_set_text(wclock_cond_, WeatherWord(w.code));
+    lv_obj_center(wclock_cond_);
+    lv_obj_remove_flag(wclock_cond_box_, LV_OBJ_FLAG_HIDDEN);
+    DrawWeatherIcon(WeatherKind(w.code), w.is_day);
+    const int temp_w = std::clamp(static_cast<int>((w.temperature + 10.0f) / 45.0f * kBarW), 1, kBarW);   // -10 .. 35 C fills the bar
+    lv_obj_set_width(wclock_temp_fill_, temp_w);
+    snprintf(text, sizeof(text), "%.0f\xC2\xB0" "C", w.temperature);
+    lv_label_set_text(wclock_temp_text_, text);
+    lv_obj_set_width(wclock_hum_fill_, std::clamp(w.humidity * kBarW / 100, 1, kBarW));
+    snprintf(text, sizeof(text), "%d%%", w.humidity);
+    lv_label_set_text(wclock_hum_text_, text);
+}
+
+void WalleDisplay::SetClockWeather(const ClockWeather& weather) {
+    char sig[160];
+    snprintf(sig, sizeof(sig), "%d|%s|%.0f|%.0f|%.0f|%.0f|%.0f|%d|%d|%d|%d", weather.ok, weather.place.c_str(), weather.temperature, weather.feels_like,
+             weather.today_min, weather.today_max, weather.wind_kmh, weather.humidity, weather.code, weather.rain_chance, weather.is_day);
+    DisplayLockGuard lock(this);
+    if (wclock_sig_ == sig) {
+        return;
+    }
+    wclock_sig_ = sig;
+    wclock_weather_ = weather;
+    wclock_info_index_ = -1;   // the rotating line is rebuilt on the next refresh
+    PaintClockWeather();
+}
+
+void WalleDisplay::RefreshWeatherClock(time_t now) {
+    struct tm local;
+    localtime_r(&now, &local);
+    const bool synced = local.tm_year >= 2025 - 1900;
+    DisplayLockGuard lock(this);
+    char text[48];
+    if (synced) {
+        snprintf(text, sizeof(text), "%02d", local.tm_sec);
+    } else {
+        snprintf(text, sizeof(text), "--");
+    }
+    lv_label_set_text(wclock_sec_, text);
+
+    const int minute_of_day = synced ? local.tm_hour * 60 + local.tm_min : -1;
+    if (minute_of_day != wclock_last_minute_) {
+        wclock_last_minute_ = minute_of_day;
+        const int digits[4] = {synced ? local.tm_hour / 10 : -1, synced ? local.tm_hour % 10 : -1, synced ? local.tm_min / 10 : -1, synced ? local.tm_min % 10 : -1};
+        for (int d = 0; d < 4; ++d) {
+            SetSegDigit(wclock_segments_[d], digits[d]);
+        }
+        if (synced) {
+            snprintf(text, sizeof(text), "%02d-%02d-%04d", local.tm_mday, local.tm_mon + 1, local.tm_year + 1900);
+            lv_label_set_text(wclock_date_, text);
+            lv_label_set_text(wclock_wday_, kWeekdayNames[local.tm_wday % 7]);
+        } else {
+            lv_label_set_text(wclock_date_, "waiting for time");
+            lv_label_set_text(wclock_wday_, "");
+        }
+    }
+
+    // The line under the city changes every 4 seconds: wind, today's range, feels like, chance of rain.
+    const ClockWeather& w = wclock_weather_;
+    std::string lines[4];
+    int n = 0;
+    if (w.ok) {
+        snprintf(text, sizeof(text), "Wind %.0f km/h", w.wind_kmh);
+        lines[n++] = text;
+        snprintf(text, sizeof(text), "Min %.0f\xC2\xB0  Max %.0f\xC2\xB0", w.today_min, w.today_max);
+        lines[n++] = text;
+        snprintf(text, sizeof(text), "Feels like %.0f\xC2\xB0", w.feels_like);
+        lines[n++] = text;
+        if (w.rain_chance >= 0) {
+            snprintf(text, sizeof(text), "Rain today %d%%", w.rain_chance);
+            lines[n++] = text;
+        }
+    } else {
+        lines[n++] = "Set a weather city";
+    }
+    const int index = static_cast<int>((now / 4) % n);
+    if (index != wclock_info_index_) {
+        wclock_info_index_ = index;
+        lv_label_set_text(wclock_info_, lines[index].c_str());
+    }
+}
+
+void WalleDisplay::CreateFlipClock() {
+    const lv_font_t* big = &lv_font_montserrat_20;
+    lv_obj_t* root = MakeBox(clock_root_, 0, 0, width_, height_, kFaceBg, 0);
+    fclock_root_ = root;
+    // One flip card: a dark card with a lighter top half, the digit, and the black split line (with its two notches) over it.
+    auto card = [&](int x, int y, int w, int h, int index, int dw, int dh, int t) {
+        MakeBox(root, x, y, w, h, 0x2a2a2a, 6);
+        MakeBox(root, x, y, w, h / 2, 0x363636, 6);
+        MakeSegDigit(root, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh, t, 0xf2f2f2, fclock_segments_[index]);
+        MakeBox(root, x, y + h / 2 - 1, w, 2, kFaceBg, 0);
+        MakeBox(root, x - 1, y + h / 2 - 3, 4, 6, kFaceBg, 1);
+        MakeBox(root, x + w - 3, y + h / 2 - 3, 4, 6, kFaceBg, 1);
+    };
+    const int top_x[4] = {6, 60, 130, 184};
+    for (int d = 0; d < 4; ++d) {
+        card(top_x[d], 34, 50, 76, d, 30, 54, 7);
+    }
+    MakeBox(root, 116, 58, 7, 7, 0xf2f2f2, 2);   // the colon
+    MakeBox(root, 116, 82, 7, 7, 0xf2f2f2, 2);
+    card(130, 136, 46, 72, 4, 28, 50, 6);         // seconds
+    card(182, 136, 46, 72, 5, 28, 50, 6);
+    fclock_wday_ = MakeLabel(root, big, 0x5be35b, "");
+    lv_obj_set_pos(fclock_wday_, 26, 146);
+    fclock_date_ = MakeLabel(root, big, 0xffffff, "");
+    lv_obj_set_pos(fclock_date_, 8, 180);
+    lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+}
+
+void WalleDisplay::RefreshFlipClock(time_t now) {
+    struct tm local;
+    localtime_r(&now, &local);
+    const bool synced = local.tm_year >= 2025 - 1900;
+    DisplayLockGuard lock(this);
+    const int second = synced ? local.tm_sec : -1;
+    if (second != fclock_last_second_) {
+        fclock_last_second_ = second;
+        SetSegDigit(fclock_segments_[4], synced ? second / 10 : -1);
+        SetSegDigit(fclock_segments_[5], synced ? second % 10 : -1);
+    }
+    const int minute_of_day = synced ? local.tm_hour * 60 + local.tm_min : -1;
+    if (minute_of_day == fclock_last_minute_) {
+        return;
+    }
+    fclock_last_minute_ = minute_of_day;
+    SetSegDigit(fclock_segments_[0], synced ? local.tm_hour / 10 : -1);
+    SetSegDigit(fclock_segments_[1], synced ? local.tm_hour % 10 : -1);
+    SetSegDigit(fclock_segments_[2], synced ? local.tm_min / 10 : -1);
+    SetSegDigit(fclock_segments_[3], synced ? local.tm_min % 10 : -1);
+    char text[48];
+    if (synced) {
+        snprintf(text, sizeof(text), "%02d-%02d-%04d", local.tm_mday, local.tm_mon + 1, local.tm_year + 1900);
+        lv_label_set_text(fclock_date_, text);
+        lv_label_set_text(fclock_wday_, kWeekdayNames[local.tm_wday % 7]);
+    } else {
+        lv_label_set_text(fclock_date_, "waiting for time");
+        lv_label_set_text(fclock_wday_, "");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- the city clock face (clock_face = city)
+// With walle_city_art.inc (made by tools/make_city_art.py, not in git) the face lies on Seeed's SenseCAP Indicator clock background (Apache-2.0), shrunk to
+// 240 x 240; without it the skylines are drawn here in the same colours.
+#if __has_include("walle_city_art.inc")
+#include "walle_city_art.inc"
+#define WALLE_HAS_CITY_ART 1
+#endif
+namespace {
+constexpr uint32_t kCityNight = 0x0a1f2b;      // the dark middle
+constexpr uint32_t kCitySkyTop = 0x9cea7b;     // the light green sky over the top skyline
+constexpr uint32_t kCitySkyLow = 0x3fae62;
+constexpr uint32_t kCityShadow = 0x0c2b2c;     // the top skyline's dark buildings
+constexpr uint32_t kCityCard = 0x123c55;
+constexpr uint32_t kCityCardTop = 0x174a68;
+constexpr uint32_t kCityDigit = 0xf2f6f8;
+// A wind turbine's blades in a 24 x 24 box with the hub in the middle (lv_line keeps pointers to its points, so they live here).
+const lv_point_precise_t kBladeA[] = {{12, 0}, {12, 12}, {23, 18}};
+const lv_point_precise_t kBladeB[] = {{12, 12}, {1, 18}};
+
+void Turbine(lv_obj_t* parent, int x, int base_y, int height, uint32_t color) {
+    MakeBox(parent, x - 1, base_y - height, 2, height, color, 0);
+    for (const auto* pts : {kBladeA, kBladeB}) {
+        lv_obj_t* line = lv_line_create(parent);
+        lv_line_set_points(line, pts, pts == kBladeA ? 3 : 2);
+        lv_obj_set_style_line_width(line, 2, 0);
+        lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
+        lv_obj_set_style_line_rounded(line, true, 0);
+        lv_obj_set_pos(line, x - 12, base_y - height - 12);
+    }
+}
+}  // namespace
+
+void WalleDisplay::CreateCityClock() {
+    const lv_font_t* small = LV_FONT_DEFAULT;
+    lv_obj_t* root = MakeBox(clock_root_, 0, 0, width_, height_, kCityNight, 0);
+    cclock_root_ = root;
+    int date_y = 90, cards_y = 110;
+#ifdef WALLE_HAS_CITY_ART
+    static lv_image_dsc_t art;   // the picture stays in flash; LVGL draws it straight from there
+    memset(&art, 0, sizeof(art));
+    art.header.magic = LV_IMAGE_HEADER_MAGIC;
+    art.header.cf = LV_COLOR_FORMAT_RGB565;
+    art.header.w = kCityArtSize;
+    art.header.h = kCityArtSize;
+    art.header.stride = kCityArtSize * 2;
+    art.data_size = sizeof(kCityArtData);
+    art.data = kCityArtData;
+    lv_obj_t* bg = lv_image_create(root);
+    lv_image_set_src(bg, &art);
+    lv_obj_set_pos(bg, (width_ - kCityArtSize) / 2, (height_ - kCityArtSize) / 2);
+    lv_obj_set_style_bg_color(root, lv_color_hex(0x000000), 0);
+    date_y = 64;
+    cards_y = 86;
+#else
+    // the top: a green sky with a dark skyline standing on its lower edge, cranes and turbines
+    lv_obj_t* sky = MakeBox(root, 0, 0, width_, 82, kCitySkyTop, 0);
+    lv_obj_set_style_bg_grad_color(sky, lv_color_hex(kCitySkyLow), 0);
+    lv_obj_set_style_bg_grad_dir(sky, LV_GRAD_DIR_VER, 0);
+    const int top_buildings[][3] = {{0, 18, 22}, {16, 14, 34}, {30, 20, 26}, {50, 10, 48}, {60, 18, 30}, {78, 24, 40}, {102, 12, 56}, {114, 20, 34},
+                                    {134, 16, 44}, {150, 26, 28}, {176, 14, 38}, {190, 22, 24}, {212, 12, 32}, {224, 16, 20}};
+    for (const auto& b : top_buildings) {   // x, width, height
+        MakeBox(root, b[0], 82 - b[2], b[1], b[2], kCityShadow, 0);
+    }
+    MakeBox(root, 106, 82 - 66, 4, 10, kCityShadow, 1);   // a spire
+    MakeBox(root, 150, 82 - 52, 34, 3, kCityShadow, 0);   // a crane: jib and mast
+    MakeBox(root, 156, 82 - 52, 3, 24, kCityShadow, 0);
+    Turbine(root, 196, 82 - 24, 30, kCityShadow);
+    Turbine(root, 226, 82 - 20, 24, kCityShadow);
+#endif
+
+    cclock_date_ = MakeLabel(root, small, 0xffffff, "");
+    lv_obj_set_pos(cclock_date_, 10, date_y);
+
+    // two big flip cards: HH and MM
+    for (int c = 0; c < 2; ++c) {
+        const int x = c == 0 ? 6 : 124;
+        const int y = cards_y;
+        MakeBox(root, x, y, 110, 72, kCityCard, 7);
+        MakeBox(root, x, y, 110, 36, kCityCardTop, 7);
+        for (int d = 0; d < 2; ++d) {
+            MakeSegDigit(root, x + 14 + d * 46, y + 10, 36, 52, 7, kCityDigit, cclock_segments_[c * 2 + d]);
+        }
+        MakeBox(root, x, y + 35, 110, 2, kCityNight, 0);   // the split line
+    }
+    MakeBox(root, 118, cards_y + 20, 4, 4, kCityDigit, 2);   // the colon
+    MakeBox(root, 118, cards_y + 46, 4, 4, kCityDigit, 2);
+#ifndef WALLE_HAS_CITY_ART
+    // the bottom: a green skyline in three shades with turbines
+    const int low_buildings[][4] = {{0, 20, 26, 0x2f9e57}, {18, 14, 40, 0x4cc46a}, {32, 24, 30, 0x2f9e57}, {56, 12, 48, 0x7fdc7a}, {68, 20, 34, 0x4cc46a},
+                                    {88, 16, 24, 0x2f9e57}, {104, 22, 44, 0x4cc46a}, {126, 12, 30, 0x7fdc7a}, {138, 26, 38, 0x2f9e57}, {164, 14, 26, 0x4cc46a},
+                                    {178, 20, 42, 0x7fdc7a}, {198, 16, 30, 0x2f9e57}, {214, 26, 22, 0x4cc46a}};
+    for (const auto& b : low_buildings) {   // x, width, height, colour
+        MakeBox(root, b[0], height_ - b[2], b[1], b[2], b[3], 0);
+    }
+    Turbine(root, 46, height_ - 30, 26, 0x9be8a0);
+    Turbine(root, 156, height_ - 38, 22, 0x9be8a0);
+    Turbine(root, 232, height_ - 22, 26, 0x9be8a0);
+#endif
+    lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+}
+
+void WalleDisplay::RefreshCityClock(time_t now) {
+    struct tm local;
+    localtime_r(&now, &local);
+    const bool synced = local.tm_year >= 2025 - 1900;
+    const int minute_of_day = synced ? local.tm_hour * 60 + local.tm_min : -1;
+    if (minute_of_day == cclock_last_minute_) {
+        return;
+    }
+    cclock_last_minute_ = minute_of_day;
+    DisplayLockGuard lock(this);
+    SetSegDigit(cclock_segments_[0], synced ? local.tm_hour / 10 : -1);
+    SetSegDigit(cclock_segments_[1], synced ? local.tm_hour % 10 : -1);
+    SetSegDigit(cclock_segments_[2], synced ? local.tm_min / 10 : -1);
+    SetSegDigit(cclock_segments_[3], synced ? local.tm_min % 10 : -1);
+    static constexpr const char* kDayNames[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    char text[64];
+    if (synced) {
+        snprintf(text, sizeof(text), "%s, %02d-%02d-%04d", kDayNames[local.tm_wday % 7], local.tm_mday, local.tm_mon + 1, local.tm_year + 1900);
+    } else {
+        snprintf(text, sizeof(text), "waiting for time");
+    }
+    lv_label_set_text(cclock_date_, text);
+}
+
+void WalleDisplay::SetClockFace(int face) {
+    DisplayLockGuard lock(this);
+    clock_face_ = (face >= 0 && face <= 3) ? face : 0;
+    if (wclock_root_ != nullptr) {
+        if (clock_face_ == 1) lv_obj_remove_flag(wclock_root_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(wclock_root_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (fclock_root_ != nullptr) {
+        if (clock_face_ == 2) lv_obj_remove_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (cclock_root_ != nullptr) {
+        if (clock_face_ == 3) lv_obj_remove_flag(cclock_root_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(cclock_root_, LV_OBJ_FLAG_HIDDEN);
+    }
+    cclock_last_minute_ = -2;
+    clock_last_minute_ = -1;
+    wclock_last_minute_ = -2;
+    fclock_last_minute_ = -2;
+    fclock_last_second_ = -2;
+    wclock_info_index_ = -1;
+    UpdateWaveTimer();
 }
 
 // Nayuki's qrcodegen, linked in by the esp_emote_gfx component (its header is not on our include path,
@@ -2767,11 +3307,16 @@ void WalleDisplay::ShowIdleClock(bool show) {
             lv_obj_add_flag(clock_root_, LV_OBJ_FLAG_HIDDEN);
         }
         clock_shown_ = show;
+        UpdateWaveTimer();   // the weather face's wave runs only while the clock shows
         if (mute_on_) {
             PlaceMuteIcon();   // over the clock too, and back beside the Wi-Fi icon on the eyes
         }
     }
     clock_last_minute_ = -1;
+    wclock_last_minute_ = -2;
+    fclock_last_minute_ = -2;
+    fclock_last_second_ = -2;
+    cclock_last_minute_ = -2;
     if (show) {
         RefreshIdleClock();
     }
@@ -2782,6 +3327,18 @@ void WalleDisplay::RefreshIdleClock() {
         return;
     }
     time_t now = time(nullptr);
+    if (clock_face_ == 1 && wclock_root_ != nullptr) {
+        RefreshWeatherClock(now);
+        return;
+    }
+    if (clock_face_ == 2 && fclock_root_ != nullptr) {
+        RefreshFlipClock(now);
+        return;
+    }
+    if (clock_face_ == 3 && cclock_root_ != nullptr) {
+        RefreshCityClock(now);
+        return;
+    }
     struct tm local;
     localtime_r(&now, &local);
     const bool synced = local.tm_year >= 2025 - 1900;

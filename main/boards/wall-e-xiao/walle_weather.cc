@@ -112,13 +112,18 @@ std::expected<void, std::string> WalleWeather::Geocode(const std::string& city) 
     }
     const cJSON* name = cJSON_GetObjectItem(first, "name");
     const cJSON* country = cJSON_GetObjectItem(first, "country");
+    const cJSON* code = cJSON_GetObjectItem(first, "country_code");
     {
         std::lock_guard<std::mutex> lock(mutex_);
         latitude_ = NumberOr(first, "latitude", 0);
         longitude_ = NumberOr(first, "longitude", 0);
         place_name_ = cJSON_IsString(name) ? name->valuestring : city;
+        short_place_ = place_name_;
         if (cJSON_IsString(country)) {
             place_name_ += std::string(", ") + country->valuestring;
+        }
+        if (cJSON_IsString(code) && code->valuestring[0] != '\0') {
+            short_place_ += std::string(", ") + code->valuestring;   // "Amsterdam, NL"
         }
         geocoded_city_ = city;
     }
@@ -148,7 +153,7 @@ std::expected<void, std::string> WalleWeather::Fetch() {
         snprintf(url, sizeof(url),
                  "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
                  "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
-                 "weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,"
+                 "weather_code,wind_speed_10m,is_day&daily=temperature_2m_max,temperature_2m_min,"
                  "precipitation_probability_max&timezone=auto&forecast_days=1",
                  latitude_, longitude_);
     }
@@ -170,6 +175,7 @@ std::expected<void, std::string> WalleWeather::Fetch() {
         humidity_ = static_cast<int>(NumberOr(current, "relative_humidity_2m", 0));
         wind_kmh_ = NumberOr(current, "wind_speed_10m", 0);
         weather_code_ = static_cast<int>(NumberOr(current, "weather_code", -1));
+        is_day_ = NumberOr(current, "is_day", 1) != 0;
         today_min_ = daily ? FirstOr(daily, "temperature_2m_min", temperature_) : temperature_;
         today_max_ = daily ? FirstOr(daily, "temperature_2m_max", temperature_) : temperature_;
         rain_chance_ =
@@ -225,6 +231,27 @@ std::string WalleWeather::ClockLine() {
         }
     }
     return text;
+}
+
+ClockWeather WalleWeather::ClockData() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ClockWeather w;
+    if (!have_reading_ ||
+        esp_timer_get_time() - fetched_at_us_ > static_cast<int64_t>(3 * 3600) * 1000000) {
+        return w;
+    }
+    w.ok = true;
+    w.place = short_place_.empty() ? place_name_ : short_place_;
+    w.temperature = temperature_;
+    w.feels_like = feels_like_;
+    w.today_min = today_min_;
+    w.today_max = today_max_;
+    w.wind_kmh = wind_kmh_;
+    w.humidity = humidity_;
+    w.code = weather_code_;
+    w.rain_chance = rain_chance_;
+    w.is_day = is_day_;
+    return w;
 }
 
 void WalleWeather::RefreshInBackground(int max_age_s) {

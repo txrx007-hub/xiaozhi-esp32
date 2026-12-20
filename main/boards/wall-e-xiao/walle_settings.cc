@@ -26,6 +26,14 @@ constexpr int kMusicIconCount = 5;
 // How Jarvis's spoken words show under the face: one line scrolling right to left, or chat-style lines scrolling top to bottom.
 constexpr const char* kSubtitleStyles[] = {"line", "chat"};
 constexpr int kSubtitleStyleCount = 2;
+// The idle clock: base = the big seven-segment clock, weather = a weather-station face (city, big coloured time, weather picture, seconds,
+// date, temperature and humidity bars), flip = flip-card digits with the weekday, the date and flip-card seconds. The names are also what the
+// settings pages show in their drop-down.
+constexpr const char* kClockFaces[] = {"base", "weather", "flip", "city"};
+constexpr int kClockFaceCount = 4;
+// The Claude usage screen's layout ("Claude usage on"). The robot only keeps it: the voice server reads it from /api/settings when it draws the screen.
+constexpr const char* kClaudeLayouts[] = {"cards", "gauge", "meter", "panel", "tokens"};
+constexpr int kClaudeLayoutCount = 5;
 
 std::string Trim(const std::string& text) {
     size_t start = 0;
@@ -135,6 +143,10 @@ WalleSettings::WalleSettings() {
         {"quiet_start", Kind::kTimeOfDay, -1, 1439, -1, "night mode start, HH:MM or off"},
         {"quiet_end", Kind::kTimeOfDay, -1, 1439, -1, "night mode end, HH:MM or off"},
         {"idle_clock_min", Kind::kInt, 0, 120, 5, "show the big clock after this many idle minutes (0 = off)"},
+        {"claude_layout", Kind::kClaudeLayout, 0, kClaudeLayoutCount - 1, 0,
+         "the look of the Claude usage screen (\"Claude usage on\"): cards = two cards with bars, gauge = a round meter for the 5-hour limit, meter = compact with a warning box, panel = like Claude's own usage page, tokens = tokens today, this week and month, the API value and a bar per day"},
+        {"clock_face", Kind::kClockFace, 0, kClockFaceCount - 1, 0,
+         "the idle clock's look: base = the big clock, weather = a weather-station clock with the city, the weather, seconds, temperature and humidity (needs a weather city), flip = flip-card digits with the date and seconds, city = big flip cards between a green city skyline with wind turbines"},
         {"weather_city", Kind::kText, 0, 40, 0, "city for the weather, for example Amsterdam, or off"},
         {"subtitle_style", Kind::kSubtitleStyle, 0, kSubtitleStyleCount - 1, 0,
          "how Jarvis's words show under the face: line = one line scrolling from right to left, chat = lines of text that scroll from top to bottom as they are spoken"},
@@ -230,6 +242,10 @@ std::string WalleSettings::Format(const Def& def, int value) const {
             return kMusicIcons[value < 0 ? 0 : (value >= kMusicIconCount ? kMusicIconCount - 1 : value)];
         case Kind::kSubtitleStyle:
             return kSubtitleStyles[value < 0 ? 0 : (value >= kSubtitleStyleCount ? kSubtitleStyleCount - 1 : value)];
+        case Kind::kClockFace:
+            return kClockFaces[value < 0 ? 0 : (value >= kClockFaceCount ? kClockFaceCount - 1 : value)];
+        case Kind::kClaudeLayout:
+            return kClaudeLayouts[value < 0 ? 0 : (value >= kClaudeLayoutCount ? kClaudeLayoutCount - 1 : value)];
         case Kind::kBool:
             return value ? "1" : "0";
         default:
@@ -259,6 +275,10 @@ std::string WalleSettings::Range(const Def& def) const {
             return "music icon 1, music icon 2, music icon 3, music icon 4, station cover";
         case Kind::kSubtitleStyle:
             return "line, chat";
+        case Kind::kClockFace:
+            return "base, weather, flip, city";
+        case Kind::kClaudeLayout:
+            return "cards, gauge, meter, panel, tokens";
         case Kind::kBool:
             return "0 or 1";
         case Kind::kText:
@@ -372,6 +392,22 @@ std::expected<int, std::string> WalleSettings::Parse(const Def& def,
                 }
             }
             return std::unexpected("subtitle_style must be line or chat.");
+
+        case Kind::kClockFace:
+            for (int i = 0; i < kClockFaceCount; ++i) {
+                if (text == kClockFaces[i] || text == std::to_string(i)) {
+                    return i;
+                }
+            }
+            return std::unexpected("clock_face must be base, weather, flip or city.");
+
+        case Kind::kClaudeLayout:
+            for (int i = 0; i < kClaudeLayoutCount; ++i) {
+                if (text == kClaudeLayouts[i] || text == std::to_string(i)) {
+                    return i;
+                }
+            }
+            return std::unexpected("claude_layout must be cards, gauge, meter, panel or tokens.");
 
         default:
             if (!ParseInt(text, value)) {

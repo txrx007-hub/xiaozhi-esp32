@@ -66,6 +66,8 @@ const char* KindName(WalleSettings::Kind kind) {
         case WalleSettings::Kind::kVisualizerMode: return "enum";
         case WalleSettings::Kind::kMusicIcon: return "enum";
         case WalleSettings::Kind::kSubtitleStyle: return "enum";
+        case WalleSettings::Kind::kClockFace: return "enum";
+        case WalleSettings::Kind::kClaudeLayout: return "enum";
         case WalleSettings::Kind::kText: return "text";
     }
     return "int";
@@ -142,6 +144,22 @@ cJSON* SettingToJson(const WalleSettings::Def& def) {
             cJSON* options = cJSON_AddArrayToObject(item, "options");
             for (const char* style : {"line", "chat"}) {
                 cJSON_AddItemToArray(options, cJSON_CreateString(style));
+            }
+            break;
+        }
+        case WalleSettings::Kind::kClockFace: {
+            cJSON_AddStringToObject(item, "value", settings.FormatCurrent(def).c_str());
+            cJSON* options = cJSON_AddArrayToObject(item, "options");
+            for (const char* face : {"base", "weather", "flip", "city"}) {
+                cJSON_AddItemToArray(options, cJSON_CreateString(face));
+            }
+            break;
+        }
+        case WalleSettings::Kind::kClaudeLayout: {
+            cJSON_AddStringToObject(item, "value", settings.FormatCurrent(def).c_str());
+            cJSON* options = cJSON_AddArrayToObject(item, "options");
+            for (const char* layout : {"cards", "gauge", "meter", "panel", "tokens"}) {
+                cJSON_AddItemToArray(options, cJSON_CreateString(layout));
             }
             break;
         }

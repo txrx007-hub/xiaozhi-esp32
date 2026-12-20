@@ -404,3 +404,6 @@ to one side for thinking); never during music or radio, a nap, a photo or a foll
 - Credits: eye GIFs by txp666 (otto-emoji-gif-component, MIT, see `eyes/LICENSE-otto-emoji-gif`);
   ideas from polunzh/xiaozhi-esp32 (instant wake cue, idle clock) and ricklon/xiaozhi-esp32
   (console, standby, diagnostics). No code or assets from the original Wall-E firmware.
+- The "city" idle clock face can use the clock background of Seeed Studio's SenseCAP Indicator firmware
+  (github.com/Seeed-Solution/SenseCAP_Indicator_ESP32, Apache License 2.0, Copyright Seeed Technology Co., Ltd.), shrunk to 240 x 240 by
+  `tools/make_city_art.py` into `walle_city_art.inc`, which is not in this repository; without it the face draws its own skyline.

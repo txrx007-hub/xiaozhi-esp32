@@ -11,6 +11,7 @@
 
 #include "lcd_display.h"
 #include "walle_spectrum.h"
+#include "walle_weather.h"
 
 // Upstream's SPI LCD face display plus Wall-E extras. Everything visual that is not a
 // plain emotion lives here: held emotions, the idle clock, the status dot, the blank
@@ -92,6 +93,13 @@ public:
     bool IsIdleClockShown() const { return clock_shown_; }
     void RefreshIdleClock();  // call about once per second while shown
     void SetWeatherLine(const std::string& line);
+    // Setting clock_face: 0 = base (the big seven-segment clock), 1 = weather (a weather-station face: city, a rotating line with wind / min-max /
+    // feels like / rain, big two-colour HH MM, weather picture, condition, seconds, date and weekday, temperature and humidity bars, a small wave),
+    // 2 = flip (HH:MM on four flip cards, the weekday and the date, the seconds on two smaller flip cards),
+    // 3 = city (two big flip cards HH and MM between a green city skyline with wind turbines, the date above them).
+    void SetClockFace(int face);
+    // The weather for that face, handed over about once a second while the clock shows; only what changed is redrawn.
+    void SetClockWeather(const ClockWeather& weather);
 
     // QR page: a full-screen white page with a QR code, a title and the address under it, drawn over
     // everything (like the idle clock). Hidden by HideQr(), and automatically by ShowIdleClock(false),
@@ -443,6 +451,56 @@ private:
     bool clock_shown_ = false;
     int clock_last_minute_ = -1;
     std::string weather_line_;
+
+    // The weather clock face (clock_face = weather): a full-screen box inside clock_root_, over the base face, under the Wi-Fi copy.
+    void CreateWeatherClock();
+    void RefreshWeatherClock(time_t now);      // every call: the seconds and the rotating line; the rest when it changed
+    void PaintClockWeather();                   // the weather parts from wclock_weather_
+    void DrawWeatherIcon(int kind, bool day);   // the weather picture, built from plain shapes (kind: see the .cc)
+    void UpdateWaveTimer();                     // runs the wave only while the weather face shows
+    static void WaveStep(lv_timer_t* timer);
+    int clock_face_ = 0;
+    lv_obj_t* wclock_root_ = nullptr;
+    lv_obj_t* wclock_city_ = nullptr;
+    lv_obj_t* wclock_info_ = nullptr;
+    lv_obj_t* wclock_segments_[4][7] = {};
+    lv_obj_t* wclock_icon_ = nullptr;
+    lv_obj_t* wclock_cond_box_ = nullptr;
+    lv_obj_t* wclock_cond_ = nullptr;
+    lv_obj_t* wclock_sec_ = nullptr;
+    lv_obj_t* wclock_date_ = nullptr;
+    lv_obj_t* wclock_wday_ = nullptr;
+    lv_obj_t* wclock_temp_fill_ = nullptr;
+    lv_obj_t* wclock_temp_text_ = nullptr;
+    lv_obj_t* wclock_hum_fill_ = nullptr;
+    lv_obj_t* wclock_hum_text_ = nullptr;
+    lv_obj_t* wclock_wave_[10] = {};
+    lv_timer_t* wclock_wave_timer_ = nullptr;
+    int wclock_wave_phase_ = 0;
+    ClockWeather wclock_weather_;
+    std::string wclock_sig_;          // what the weather parts were last drawn from
+    int wclock_icon_kind_ = -2;
+    bool wclock_icon_day_ = true;
+    int wclock_last_minute_ = -2;
+    int wclock_info_index_ = -1;
+
+    // The flip clock face (clock_face = flip), built the same way.
+    void CreateFlipClock();
+    void RefreshFlipClock(time_t now);
+    lv_obj_t* fclock_root_ = nullptr;
+    lv_obj_t* fclock_segments_[6][7] = {};   // H H M M, then the two seconds digits
+    lv_obj_t* fclock_wday_ = nullptr;
+    lv_obj_t* fclock_date_ = nullptr;
+    int fclock_last_minute_ = -2;
+    int fclock_last_second_ = -2;
+
+    // The city clock face (clock_face = city).
+    void CreateCityClock();
+    void RefreshCityClock(time_t now);
+    lv_obj_t* cclock_root_ = nullptr;
+    lv_obj_t* cclock_segments_[4][7] = {};
+    lv_obj_t* cclock_date_ = nullptr;
+    int cclock_last_minute_ = -2;
 
     void CreateQr();  // lazily, the first time a QR page is shown (the code canvas needs memory)
     bool DrawQr(const std::string& text);  // false if the text is too long for a version-10 code
